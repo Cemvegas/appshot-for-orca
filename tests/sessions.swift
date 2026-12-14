@@ -49,6 +49,14 @@ func verifySessions() {
       VisibleTab(node: nodes[$0.offset], title: $0.element, selected: $0.offset == selected)
     }
   }
+  let translated = visible(["One", "İki", "README"], 1)
+  let localized = CaptureSnapshot.pin(window: nodes[0], tabs: translated, layout: bb, input: nodes[1])!
+  precondition(localized.anchor == nil)
+  precondition(localized.pendingSelection(translated, bb, nodes[1]) == true)
+  precondition(localized.pendingSelection(translated, bb, nodes[2]) == false)
+  precondition(localized.pendingSelection(translated, aa, nodes[1]) != true)
+  precondition(localized.pendingSelection(translated, layout(second, [second], "other"), nodes[1]) != true)
+  print("PASS: localized current chat title requires stable composer and session")
   let old = visible(["One", "Two", "README"], 1)
   precondition(anchor.matches(bb, old))
   precondition(!anchor.matches(bb, screen(1)))  // same titles, replaced AX objects

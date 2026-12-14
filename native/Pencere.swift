@@ -367,6 +367,7 @@ struct CaptureSnapshot {
   let selected: AXUIElement
   let input: AXUIElement?
   let nodes: [AXUIElement]
+  var initialLayout: ChatLayout? = nil
   var last: ChatTarget? { anchor?.layout.last }
 
   static func read(layoutReader: () -> ChatLayout? = ChatLayout.read) -> CaptureSnapshot? {
@@ -400,7 +401,7 @@ struct CaptureSnapshot {
       return CaptureAnchor(window: window, layout: l, nodes: nodes)
     }
     return CaptureSnapshot(
-      window: window, anchor: anchor, selected: chosen.node, input: input, nodes: nodes)
+      window: window, anchor: anchor, selected: chosen.node, input: input, nodes: nodes, initialLayout: layout)
   }
 
   func pendingSelection(_ tabs: [VisibleTab], _ layout: ChatLayout?, _ box: AXUIElement?) -> Bool? {
@@ -410,7 +411,17 @@ struct CaptureSnapshot {
     if let input, let box, input != box { return false }
     guard let box else { return nil }
     guard let layout else { return input == box ? true : nil }
-    guard layout.active?.chat == true, Self.agrees(layout, tabs) else { return nil }
+    guard layout.active?.chat == true else { return nil }
+    // Current chat only. Orca can display a localized title while persisting another.
+    // Require the original composer, tab nodes, selection and session throughout.
+    if let initialLayout, input == box, initialLayout.last == layout.last,
+      initialLayout.active?.chat == true, initialLayout.group.tabOrder == layout.group.tabOrder,
+      layout.tabs.count == tabs.count, let target = layout.last,
+      let index = layout.index(target), tabs[index].selected
+    {
+      return true
+    }
+    guard Self.agrees(layout, tabs) else { return nil }
     return true
   }
 
