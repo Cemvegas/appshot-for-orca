@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">AppShot for Orca</title>
+  <defs>
+    <linearGradient id="blue" x1="0.18" y1="0" x2="0.78" y2="1">
+      <stop stop-color="#506BFF"/>
+      <stop offset=".55" stop-color="#334EF4"/>
+      <stop offset="1" stop-color="#1E2CC5"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#blue)" d="M128 4C68 4 44 4 24 24S4 68 4 128s0 84 20 104 44 20 104 20 84 0 104-20 20-44 20-104 0-84-20-104S188 4 128 4Z"/>
+  <g fill="none" stroke="white" stroke-width="15" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M200 113V79q0-21-21-21H75q-21 0-21 21v76q0 21 21 21h5v27l35-27h12"/>
+    <path d="M55 102h144" stroke-width="11"/>
+  </g>
+  <g fill="white"><circle cx="79" cy="81" r="6"/><circle cx="99" cy="81" r="6"/></g>
+  <path fill="#FFDC59" d="M178 127q5-10 10 0c5 24 12 31 36 36q10 5 0 10c-24 5-31 12-36 36q-5 10-10 0c-5-24-12-31-36-36q-10-5 0-10c24-5 31-12 36-36Z"/>
+</svg>

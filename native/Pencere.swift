@@ -1,0 +1,1176 @@
+import AppKit
+import ApplicationServices
+// Keep the operating system calls at the boundary. A test can supply a delayed
+// accessibility tree without taking focus or sending any keystrokes.
+import SQLite3
+import ScreenCaptureKit
+
+let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+  "Library/Caches/local.pencere")
+let session = cache.appendingPathComponent("session")
+let orcaID = "com.stablyai.orca"
+let mode = CommandLine.arguments.dropFirst().first ?? "status"
+let wm = NSWorkspace.shared
+var orca: NSRunningApplication? {
+  NSRunningApplication.runningApplications(withBundleIdentifier: orcaID).first
+}
+func options() -> [String: Any] {
+  guard let data = try? Data(contentsOf: cache.appendingPathComponent("settings.json")) else {
+    return [:]
+  }
+  return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+}
+func alive() -> Bool {
+  guard let s = try? String(contentsOf: session, encoding: .utf8), let pid = Int32(s), pid > 1
+  else { return false }
+  return kill(pid, 0) == 0
+}
+func ax(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
+  var obj: CFTypeRef?
+  AXUIElementCopyAttributeValue(e, key as CFString, &obj)
+  return obj
+}
+func element(_ e: AXUIElement, _ key: String) -> AXUIElement? {
+  guard let v = ax(e, key), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+  return (v as! AXUIElement)
+}
+func field(_ e: AXUIElement, _ key: String) -> String { ax(e, key) as? String ?? "" }
+func appRoot(_ app: NSRunningApplication) -> AXUIElement {
+  let e = AXUIElementCreateApplication(app.processIdentifier)
+  AXUIElementSetMessagingTimeout(e, 0.45)
+  return e
+}
+func isComposer(_ e: AXUIElement) -> Bool {
+  guard ["AXTextField", "AXTextArea"].contains(field(e, "AXRole")),
+    ax(e, "AXEnabled") as? Bool != false
+  else { return false }
+  let labels = [
+    "Ask anything, @ to mention files, / for commands",
+    "Bir şey sorun; dosyalara başvurmak için @, komutlar için / kullanın",
+    "Queue a message to run after the stop", "Send a message to run after the stop",
+    "Durduktan sonra işlenecek bir mesajı sıraya alın",
+    "Durduktan sonra işlenecek bir mesaj gönderin",
+  ]
+  let knownLabel = ["AXDescription", "AXTitle", "AXPlaceholderValue"].contains {
+    labels.contains(field(e, $0))
+  }
+  guard
+    (ax(e, "AXDOMClassList") as? [String])?.contains("ProseMirror") == true,
+    let renderer = orca?.bundleURL?.appendingPathComponent(
+      "Contents/Resources/app.asar/out/renderer/index.html")
+  else { return false }
+  // A browser tab in Orca can present a look-alike editable field.
+  var suggestion = false
+  var nativeComposer = false
+  var parent = element(e, "AXParent")
+  for _ in 0..<32 {
+    guard let node = parent else { return false }
+    let classes = ax(node, "AXDOMClassList") as? [String] ?? []
+    if classes.contains("group/suggestion") { suggestion = true }
+    if suggestion && classes.contains("native-chat-appearance") { nativeComposer = true }
+    if field(node, "AXRole") == "AXWebArea" {
+      guard knownLabel || nativeComposer, let url = ax(node, "AXURL") as? URL else { return false }
+      return url.isFileURL && url.standardizedFileURL.path == renderer.standardizedFileURL.path
+    }
+    parent = element(node, "AXParent")
+  }
+  return false
+}
+func isEmptyDraft(_ value: String, _ placeholder: String) -> Bool {
+  let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+  return clean.isEmpty || clean == placeholder
+
+}
+func focused(_ root: AXUIElement) -> AXUIElement? {
+  guard let e = element(root, "AXFocusedUIElement"), isComposer(e) else { return nil }
+  return e
+}
+func composer(_ root: AXUIElement) -> AXUIElement? {
+  if let e = focused(root) { return e }
+  guard let win = element(root, "AXFocusedWindow") else { return nil }
+  var queue = [win]
+  var found = [AXUIElement]()
+  var i = 0
+  let deadline = Date().addingTimeInterval(1.6)
+  while i < queue.count && i < 3500 && Date() < deadline {
+    let e = queue[i]
+    i += 1
+    let role = field(e, "AXRole")
+    if role == "AXTextArea" || role == "AXTextField" {
+      if isComposer(e) { found.append(e) }
+      continue
+    }
+    if ["AXStaticText", "AXImage", "AXButton", "AXLink", "AXMenu", "AXMenuBar"].contains(role) {
+      continue
+    }
+    if role == "AXWebArea", let url = ax(e, "AXURL") as? URL,
+      ["https", "http"].contains(url.scheme ?? "")
+    {
+      continue
+    }
+    let children = ax(e, "AXChildren") as? [AXUIElement] ?? []
+    // In native chat the draft and the entire transcript are sibling branches.
+    // Inspect only the draft branch when its direct suggestion container is present.
+    if (ax(e, "AXDOMClassList") as? [String] ?? []).contains("native-chat-appearance") {
+      let drafts = children.flatMap { ax($0, "AXChildren") as? [AXUIElement] ?? [] }.filter {
+        (ax($0, "AXDOMClassList") as? [String] ?? []).contains("group/suggestion")
+      }
+      if !drafts.isEmpty {
+        queue.append(contentsOf: drafts)
+        continue
+      }
+    }
+    queue.append(contentsOf: children)
+  }
+  return i == queue.count && found.count == 1 ? found.first : nil
+}
+func shortcut(_ code: CGKeyCode, _ flags: CGEventFlags, _ app: NSRunningApplication) -> Bool {
+  guard app.isActive, app.bundleIdentifier == orcaID, AXIsProcessTrusted(),
+    let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+    let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+  else { return false }
+  down.flags = flags
+  up.flags = flags
+  down.postToPid(app.processIdentifier)
+  up.postToPid(app.processIdentifier)
+  return true
+}
+func pause(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
+enum PasteMode: String { case current, auto, new, copy }
+func wantsNew(_ target: PasteMode, _ last: Date?, _ series: Date?, _ now: Date) -> Bool {
+  if let date = series, now.timeIntervalSince(date) < 60 { return false }
+  return target == .new || (target == .auto && now.timeIntervalSince(last ?? .distantPast) >= 60)
+}
+var lastChat: Date?
+var lastShot: Date?
+var lastField: AXUIElement?
+
+struct ChatTarget: Equatable {
+  let workspace: String
+  let group: String
+  let orcaSessionId: String
+}
+struct LayoutTab: Decodable {
+  let id, entityId, contentType, groupId: String
+  let label, customLabel: String?
+
+  var title: String { customLabel ?? label ?? "" }
+  var chat: Bool {
+    contentType == "agent-session" && id == "structured-agent-session-" + entityId
+      && UUID(uuidString: entityId) != nil
+  }
+}
+struct LayoutGroup: Decodable {
+  let id, activeTabId: String
+  let tabOrder: [String]
+  let recentTabIds: [String]?
+}
+struct ChatLayout {
+  let workspace: String
+  let group: LayoutGroup
+  let tabs: [LayoutTab]
+  var active: LayoutTab? { tabs.first { $0.id == group.activeTabId } }
+  var last: ChatTarget? {
+    guard let current = active else { return nil }
+    let recent = group.recentTabIds ?? []
+    let chat =
+      current.chat
+      ? current : recent.reversed().compactMap { id in tabs.first { $0.chat && $0.id == id } }.first
+    guard let chat else { return nil }
+    return ChatTarget(workspace: workspace, group: group.id, orcaSessionId: chat.entityId)
+  }
+  func index(_ target: ChatTarget) -> Int? {
+    guard workspace == target.workspace, group.id == target.group else { return nil }
+    return tabs.firstIndex { $0.chat && $0.entityId == target.orcaSessionId }
+  }
+
+  // Orca maintains tab selection and focus history even while the helper is stopped.
+  // Read only the current workspace layout in a single snapshot, never the transcript.
+  static func read() -> ChatLayout? {
+    let profiles = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+      "Library/Application Support/orca/profiles")
+    let databases =
+      (try? FileManager.default.contentsOfDirectory(at: profiles, includingPropertiesForKeys: nil))?
+      .map { $0.appendingPathComponent("profile-state.db") }.filter {
+        FileManager.default.fileExists(atPath: $0.path)
+      }
+    guard let databases, databases.count == 1 else { return nil }
+    var db: OpaquePointer?
+    defer { sqlite3_close(db) }
+    guard sqlite3_open_v2(databases[0].path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+      return nil
+    }
+    sqlite3_busy_timeout(db, 50)
+    guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { return nil }
+    func part<T: Decodable>(_ keys: [String]) -> T? {
+      var stmt: OpaquePointer?
+      defer { sqlite3_finalize(stmt) }
+      guard let key = try? JSONEncoder().encode(keys), let str = String(data: key, encoding: .utf8),
+        sqlite3_prepare_v2(
+          db,
+          "SELECT payload FROM profile_state_document_parts WHERE domain='workspaceSession' AND part_key=?",
+          -1, &stmt, nil) == SQLITE_OK,
+        sqlite3_bind_text(
+          stmt, 1, str.replacingOccurrences(of: "\\/", with: "/"), -1,
+          unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK,
+        sqlite3_step(stmt) == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0)
+      else { return nil }
+      return try? JSONDecoder().decode(
+        T.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0))))
+    }
+    guard let work: String = part(["activeWorktreeId"]),
+      let selected: String = part(["activeGroupIdByWorktree", work]),
+      let groups: [LayoutGroup] = part(["tabGroups", work]), groups.count == 1,
+      let g = groups.first(where: { $0.id == selected }),
+      let all: [LayoutTab] = part(["unifiedTabs", work])
+    else { return nil }
+    let order = g.tabOrder.compactMap { id in all.first { $0.id == id && $0.groupId == selected } }
+    guard order.count == g.tabOrder.count else { return nil }
+    return ChatLayout(workspace: work, group: g, tabs: order)
+  }
+}
+
+struct VisibleTab {
+  let node: AXUIElement
+  let title: String
+  let selected: Bool
+}
+func visibleTabs(_ root: AXUIElement) -> [VisibleTab] {
+  guard let win = element(root, "AXFocusedWindow") else { return [] }
+  var results = [VisibleTab]()
+  var budget = 450
+  func scan(_ e: AXUIElement, _ depth: Int) {
+    guard budget > 0, depth < 32 else { return }
+    budget -= 1
+    let role = field(e, "AXRole")
+    if [
+      "AXStaticText", "AXImage", "AXTextArea", "AXTextField", "AXToolbar", "AXList", "AXListBox",
+      "AXMenu", "AXPopUpButton",
+    ].contains(role) {
+      return
+    }
+    if role == "AXWebArea", let url = ax(e, "AXURL") as? URL, !url.isFileURL { return }
+    let classes = ax(e, "AXDOMClassList") as? [String] ?? []
+    if classes.contains("monaco-editor") || classes.contains("xterm")
+      || classes.contains("native-chat-appearance")
+      || field(e, "AXDOMIdentifier") == "workspace-list-region"
+    {
+      return
+    }
+    if role == "AXButton" {
+      let chosen = classes.contains("text-tab-active-foreground")
+      guard field(e, "AXRoleDescription") == "sortable",
+        chosen || classes.contains("text-tab-inactive-foreground")
+      else { return }
+      let title =
+        (ax(e, "AXChildren") as? [AXUIElement] ?? []).first {
+          field($0, "AXRole") == "AXStaticText"
+        }.map { field($0, "AXValue") } ?? ""
+      results.append(VisibleTab(node: e, title: title, selected: chosen))
+      return
+    }
+    for child in ax(e, "AXChildren") as? [AXUIElement] ?? [] { scan(child, depth + 1) }
+  }
+  scan(win, 0)
+  return budget > 0 ? results : []
+}
+enum SessionMatch: Equatable {
+  case ready, waiting, wrong
+  case select(Int)
+}
+func matchSession(
+  _ target: ChatTarget, _ layout: ChatLayout, _ tabs: [VisibleTab], requested: Bool
+)
+  -> SessionMatch
+{
+  guard let i = layout.index(target), let active = layout.active else { return .wrong }
+  guard tabs.count == layout.tabs.count, tabs.filter({ $0.selected }).count == 1,
+    !layout.tabs[i].title.isEmpty, tabs[i].title == layout.tabs[i].title,
+    CaptureAnchor.aligned(layout, tabs)
+  else { return .waiting }
+  if active.chat {
+    guard active.entityId == target.orcaSessionId else { return .wrong }
+    return tabs[i].selected ? .ready : .waiting
+  }
+  guard tabs.filter({ $0.title == tabs[i].title }).count == 1, layout.last == target,
+    let j = layout.tabs.firstIndex(where: { $0.id == active.id }),
+    tabs[j].selected, !requested
+  else { return .waiting }
+  return .select(i)
+}
+// Bind both the persisted identity and the live AX objects before leaving the source app.
+// A stale database snapshot alone cannot identify a same-title replacement tab.
+struct CaptureAnchor {
+  let window: AXUIElement
+  let layout: ChatLayout
+  let nodes: [AXUIElement]
+
+  static func aligned(_ l: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
+    guard !tabs.isEmpty, tabs.count == l.tabs.count, tabs.filter({ $0.selected }).count == 1 else {
+      return false
+    }
+    return zip(l.tabs, tabs).allSatisfy { t, v in
+      v.selected == (t.id == l.group.activeTabId) && (!t.chat || t.title == v.title)
+    }
+  }
+
+  func matches(_ l: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
+    layout.workspace == l.workspace && layout.group.id == l.group.id
+      && layout.group.tabOrder == l.group.tabOrder && nodes == tabs.map { $0.node }
+      && Self.aligned(l, tabs)
+  }
+
+  func addedChat(_ l: ChatLayout, _ tabs: [VisibleTab]) -> ChatTarget? {
+    guard l.workspace == layout.workspace, l.group.id == layout.group.id,
+      l.tabs.count == layout.tabs.count + 1, Self.aligned(l, tabs),
+      let active = l.active, active.chat, !layout.tabs.contains(where: { $0.id == active.id }),
+      let target = l.last, let i = l.index(target),
+      !nodes.contains(tabs[i].node),
+      matchSession(target, l, tabs, requested: true) == .ready
+    else { return nil }
+    var ids = l.group.tabOrder
+    var live = tabs.map { $0.node }
+    ids.remove(at: i)
+    live.remove(at: i)
+    guard ids == layout.group.tabOrder, live == nodes else { return nil }
+    return target
+  }
+}
+
+// Pin the visible selection before the picker or source application can change focus.
+// SQLite can be temporarily unavailable. Only a stable, already visible composer may
+// use the UI-only path. It never presses a tab or opens a new conversation.
+enum DeliveryStage: String {
+  case snapshot = "Couldn’t identify the Orca window or selected tab."
+  case activation = "The Orca window changed or didn’t come to the front."
+  case restore = "Couldn’t reopen the last chat tab."
+  case composer = "Couldn’t find the Orca message box."
+  case focus = "Couldn’t focus the Orca message box."
+  case selection = "The selected tab or chat changed."
+  case metadata = "Orca’s tabs took too long to load."
+  case draft = "Couldn’t check the draft attachments."
+  case keys = "The shortcut keys are still pressed."
+  case window = "Orca lost focus or the window changed."
+  case newTab = "Couldn’t verify the new chat tab."
+  case paste = "Couldn’t send the paste command."
+  case unconfirmed = "Couldn’t verify the attachment."
+  case attached = "Screenshot attached."
+  func record() {
+    // Overwrite one local outcome code. No session IDs, titles, images or draft contents.
+    try? String(describing: self).write(
+      to: cache.appendingPathComponent("last-result"), atomically: true, encoding: .utf8)
+  }
+}
+struct CaptureSnapshot {
+  let window: AXUIElement
+  let anchor: CaptureAnchor?
+  let selected: AXUIElement
+  let input: AXUIElement?
+  let nodes: [AXUIElement]
+  var last: ChatTarget? { anchor?.layout.last }
+
+  static func read(layoutReader: () -> ChatLayout? = ChatLayout.read) -> CaptureSnapshot? {
+    guard AXIsProcessTrusted(), let app = orca else { return nil }
+    let root = appRoot(app)
+    AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    guard let win = element(root, "AXFocusedWindow") else { return nil }
+    var tabs = visibleTabs(root)
+    // Electron may still be exposing its accessibility tree after AX is enabled.
+    for _ in 0..<3 where tabs.isEmpty {
+      guard element(root, "AXFocusedWindow") == win else { return nil }
+      Thread.sleep(forTimeInterval: 0.05)
+      tabs = visibleTabs(root)
+    }
+    guard tabs.filter({ $0.selected }).count == 1 else { return nil }
+    let l = layoutReader()
+    let input = composer(root)
+    guard element(root, "AXFocusedWindow") == win else { return nil }
+    return pin(window: win, tabs: tabs, layout: l, input: input)
+  }
+
+  static func pin(window: AXUIElement, tabs: [VisibleTab], layout: ChatLayout?, input: AXUIElement?)
+    -> CaptureSnapshot?
+  {
+    guard tabs.filter({ $0.selected }).count == 1, let chosen = tabs.first(where: { $0.selected })
+    else { return nil }
+    let nodes = tabs.map { $0.node }
+    // The workspace database can still describe the previous window. Never restore from it.
+    let anchor = layout.flatMap { l -> CaptureAnchor? in
+      guard Self.agrees(l, tabs), !(input != nil && l.active?.chat != true) else { return nil }
+      return CaptureAnchor(window: window, layout: l, nodes: nodes)
+    }
+    return CaptureSnapshot(
+      window: window, anchor: anchor, selected: chosen.node, input: input, nodes: nodes)
+  }
+
+  func pendingSelection(_ tabs: [VisibleTab], _ layout: ChatLayout?, _ box: AXUIElement?) -> Bool? {
+    guard tabs.map({ $0.node }) == nodes,
+      tabs.filter({ $0.selected }).map({ $0.node }) == [selected]
+    else { return false }
+    if let input, let box, input != box { return false }
+    guard let box else { return nil }
+    guard let layout else { return input == box ? true : nil }
+    guard layout.active?.chat == true, Self.agrees(layout, tabs) else { return nil }
+    return true
+  }
+
+  // An unrelated tab can be renamed while a chat is streaming. Its title is not
+  // part of the identity of the selected chat.
+  static func agrees(_ layout: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
+    guard let active = layout.active, active.chat else {
+      return CaptureAnchor.aligned(layout, tabs)
+    }
+    guard layout.tabs.count == tabs.count, let pin = layout.last, let i = layout.index(pin),
+      tabs.filter({ $0.selected }).count == 1, tabs[i].selected
+    else { return false }
+    return active.title.isEmpty || active.title == tabs[i].title
+  }
+
+  func stillSelected(_ tabs: [VisibleTab], _ layout: ChatLayout?, _ currentInput: AXUIElement?)
+    -> Bool
+  {
+    guard tabs.filter({ $0.selected }).map({ $0.node }) == [selected]
+    else { return false }
+    if let layout {
+      guard layout.active?.chat == true, Self.agrees(layout, tabs) else { return false }
+      if let anchor {
+        return anchor.layout.last == layout.last
+          && anchor.layout.group.tabOrder == layout.group.tabOrder
+      }
+    }
+    return tabs.map({ $0.node }) == nodes && input != nil && input == currentInput
+  }
+}
+
+@MainActor func restoreSession(_ anchor: CaptureAnchor, _ root: AXUIElement, _ valid: () -> Bool)
+  async -> Bool
+{
+  guard let target = anchor.layout.last else { return false }
+  var requested = false
+  let end = ProcessInfo.processInfo.systemUptime + 2.5
+  while ProcessInfo.processInfo.systemUptime < end {
+    guard valid() else { return false }
+    if let layout = ChatLayout.read() {
+      let tabs = visibleTabs(root)
+      guard tabs.isEmpty || tabs.map({ $0.node }) == anchor.nodes else { return false }
+      switch matchSession(target, layout, tabs, requested: requested) {
+      case .ready: return anchor.matches(layout, tabs) && valid()
+      case .wrong: return false
+      case .waiting: break
+      case .select(let i):
+        guard anchor.matches(layout, tabs),
+          layout.group.activeTabId == anchor.layout.group.activeTabId, valid(),
+          AXUIElementPerformAction(tabs[i].node, kAXPressAction as CFString) == .success
+        else { return false }
+        requested = true
+      }
+    }
+    await pause(100)
+  }
+  return false
+}
+
+// Count only inline image references in this composer, never images in the conversation.
+func imageCount(_ fieldNode: AXUIElement) -> Int? {
+  var queue = [fieldNode]
+  var count = 0
+  while let node = queue.popLast() {
+    if (ax(node, "AXDOMClassList") as? [String])?.contains("node-nativeChatImageReference") == true
+    {
+      count += 1
+    } else if field(node, "AXRole") != "AXStaticText" {
+      guard let children = ax(node, "AXChildren") as? [AXUIElement] else { return nil }
+      queue.append(contentsOf: children)
+    }
+  }
+  return count
+}
+
+struct PasteUI {
+  let active: () -> Bool
+  let unchanged: () -> Bool
+  let released: () -> Bool
+  let window: () -> AXUIElement?
+  var find: () -> AXUIElement?
+  let focusedField: () -> AXUIElement?
+  let requestFocus: (AXUIElement) -> Void
+  let isEmpty: (AXUIElement) -> Bool
+  let openTab: () -> Bool
+  let sendPaste: () -> Bool
+  let sessionValid: () -> Bool?
+  let newSession: () -> Bool
+  let images: (AXUIElement) -> Int?
+  var stage: (DeliveryStage) -> Void = { _ in }
+  var unconfirmed: () -> Void = {}
+  var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+  var sleep: (UInt64) async -> Void = pause
+}
+
+@MainActor func paste(
+  _ target: PasteMode, _ change: Int, _ pinned: CaptureSnapshot?,
+  configure: (inout PasteUI) -> Void = { _ in },
+  stage: @escaping (DeliveryStage) -> Void = { _ in }, unconfirmed: @escaping () -> Void = {}
+) async -> Bool {
+  guard target != .copy, let app = orca, let snapshot = pinned, AXIsProcessTrusted(),
+    CGPreflightPostEventAccess()
+  else { return false }
+  let root = appRoot(app)
+  func valid() -> Bool {
+    app.isActive && NSPasteboard.general.changeCount == change
+      && element(root, "AXFocusedWindow") == snapshot.window
+  }
+  stage(.activation)
+  app.activate(options: [])
+  for _ in 0..<24 {
+    if app.isActive, let window = element(root, "AXFocusedWindow") {
+      guard window == snapshot.window else { return false }
+      break
+    }
+    await pause(50)
+  }
+  guard valid() else { return false }
+  let anchor = snapshot.anchor
+  let direct = target == .current && (anchor == nil || anchor?.layout.active?.chat == true)
+  guard direct || anchor != nil else { return false }
+  if lastMode != target || lastDestination != snapshot.last
+    || Date().timeIntervalSince(lastShot ?? .distantPast) >= 60
+  {
+    lastShot = nil
+  }
+  if lastDestination != snapshot.last { lastChat = nil }
+  let open = wantsNew(target, lastChat, lastShot, Date())
+  if !open && !direct {
+    stage(.restore)
+    guard let anchor, await restoreSession(anchor, root, valid) else { return false }
+  }
+  var destination = anchor
+  var ui = PasteUI(
+    active: { app.isActive }, unchanged: { NSPasteboard.general.changeCount == change },
+    released: { CGEventSource.flagsState(.combinedSessionState).rawValue & 0x1e0000 == 0 },
+    window: { element(root, "AXFocusedWindow") },
+    find: {
+      if direct, let box = snapshot.input, element(box, "AXWindow") == snapshot.window,
+        isComposer(box)
+      {
+        return box
+      }
+      return composer(root)
+    },
+    focusedField: { focused(root) },
+    requestFocus: { AXUIElementSetAttributeValue($0, "AXFocused" as CFString, kCFBooleanTrue) },
+    isEmpty: { isEmptyDraft(field($0, "AXValue"), field($0, "AXDescription")) },
+    openTab: {
+      guard let anchor, let l = ChatLayout.read(),
+        l.group.activeTabId == anchor.layout.group.activeTabId,
+        anchor.matches(l, visibleTabs(root)), valid()
+      else { return false }
+      return shortcut(17, [.maskCommand, .maskAlternate], app)
+    },
+    sendPaste: { shortcut(9, .maskCommand, app) },
+    sessionValid: {
+      let l = ChatLayout.read()
+      let tabs = visibleTabs(root)
+      if tabs.isEmpty || !tabs.contains(where: { $0.selected }) { return nil }
+      if direct {
+        if anchor == nil {
+          let result = snapshot.pendingSelection(tabs, l, composer(root))
+          if result == true, let l {
+            if let destination { return destination.layout.last == l.last }
+            destination = CaptureAnchor(window: snapshot.window, layout: l, nodes: snapshot.nodes)
+          }
+          return result
+        }
+        return snapshot.stillSelected(tabs, l, l == nil ? composer(root) : nil)
+      }
+      guard let destination, let pin = destination.layout.last, let l else { return false }
+      return destination.matches(l, tabs) && matchSession(pin, l, tabs, requested: true) == .ready
+    },
+    newSession: {
+      guard let anchor, let l = ChatLayout.read() else { return false }
+      let tabs = visibleTabs(root)
+      guard anchor.addedChat(l, tabs) != nil, valid() else { return false }
+      destination = CaptureAnchor(window: anchor.window, layout: l, nodes: tabs.map { $0.node })
+      return true
+    }, images: imageCount, stage: stage, unconfirmed: unconfirmed)
+  configure(&ui)
+  guard await routePaste(target, ui, opening: open, window: snapshot.window) else { return false }
+  lastMode = target
+  lastDestination = destination?.layout.last
+  return true
+}
+
+var lastMode: PasteMode?
+var lastDestination: ChatTarget?
+@MainActor func routePaste(
+  _ target: PasteMode, _ ui: PasteUI, opening: Bool? = nil, window: AXUIElement? = nil
+) async -> Bool {
+  guard target != .copy else { return false }
+  let needsNew = opening ?? wantsNew(target, lastChat, lastShot, Date())
+  func safe(_ win: AXUIElement) -> Bool {
+    !Task.isCancelled && ui.active() && ui.window() == win && ui.unchanged() && ui.released()
+  }
+  let deadline = ui.now() + 4.0
+  var pinnedWindow: AXUIElement? = window
+  var destination: AXUIElement?
+  var openingTab = false
+  var requestedFocus = false
+  func wait(_ ms: UInt64) async {
+    let remaining = Int(((deadline - ui.now()) * 1000).rounded())
+    await ui.sleep(min(ms, UInt64(max(1, remaining))))
+  }
+
+  // Retry only observations. Never replay a keystroke, switch windows or follow
+  // a different editor once this capture has been bound to a destination.
+  while ui.now() < deadline {
+    guard !Task.isCancelled, ui.active(), ui.unchanged() else {
+      ui.stage(.window)
+      return false
+    }
+    guard let win = ui.window() else {
+      ui.stage(.window)
+      await wait(80)
+      continue
+    }
+    if let pinnedWindow, win != pinnedWindow {
+      ui.stage(.window)
+      return false
+    }
+    pinnedWindow = win
+    guard ui.released() else {
+      ui.stage(.keys)
+      await wait(80)
+      continue
+    }
+
+    if openingTab {
+      ui.stage(.newTab)
+      if let next = ui.focusedField(), ui.isEmpty(next) {
+        guard ui.newSession() else {
+          await wait(80)
+          continue
+        }
+        destination = next
+        openingTab = false
+      }
+    } else if destination == nil {
+      ui.stage(needsNew ? .newTab : .composer)
+      let candidate = needsNew ? nil : ui.find()
+      guard candidate != nil || needsNew else {
+        await wait(120)
+        continue
+      }
+      if needsNew {
+        guard ui.now() < deadline, safe(win), ui.openTab() else { return false }
+        openingTab = true
+        await wait(100)
+        continue
+      }
+      destination = candidate
+    }
+    if let field = destination {
+      ui.stage(.focus)
+      if let current = ui.focusedField() {
+        guard current == field else { return false }
+        if ui.released() {
+          ui.stage(.draft)
+          guard !needsNew || ui.isEmpty(field) else { return false }
+          guard let before = ui.images(field) else {
+            await wait(80)
+            continue
+          }
+          guard !needsNew || before == 0 else { return false }
+          guard let matches = ui.sessionValid() else {
+            ui.stage(.metadata)
+            await wait(80)
+            continue
+          }
+          guard matches else {
+            ui.stage(.selection)
+            return false
+          }
+          guard ui.focusedField() == field else {
+            ui.stage(.focus)
+            return false
+          }
+          guard ui.now() < deadline, safe(win) else {
+            ui.stage(.window)
+            return false
+          }
+          ui.stage(.paste)
+          guard ui.sendPaste() else { return false }
+          // Never retry the paste itself. A posted event is not an acknowledgement.
+          let until = ui.now() + 2
+          while true {
+            guard ui.active(), ui.window() == win, ui.unchanged(), ui.focusedField() == field else {
+              ui.unconfirmed()
+              return false
+            }
+            if let after = ui.images(field), after == before + 1, ui.sessionValid() == true,
+              ui.active(),
+              ui.window() == win
+            {
+              break
+            }
+            guard !Task.isCancelled, ui.now() < until else {
+              ui.unconfirmed()
+              return false
+            }
+            await ui.sleep(80)
+          }
+          lastField = field
+          lastShot = Date()
+          lastChat = lastShot
+          return true
+        }
+      } else if !requestedFocus {
+        guard let matches = ui.sessionValid() else {
+          ui.stage(.metadata)
+          await wait(80)
+          continue
+        }
+        guard matches else {
+          ui.stage(.selection)
+          return false
+        }
+        guard ui.now() < deadline, safe(win) else {
+          ui.stage(.window)
+          return false
+        }
+        ui.requestFocus(field)
+        requestedFocus = true
+      }
+    }
+    await wait(80)
+  }
+  return false
+}
+struct Failure: LocalizedError {
+  let message: String
+  init(_ s: String) { message = s }
+  var errorDescription: String? { message }
+}
+func windowID(_ pid: pid_t) -> CGWindowID? {
+  guard
+    let items = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0)
+      as? [[String: Any]]
+  else { return nil }
+  for row in items
+  where row[kCGWindowOwnerPID as String] as? pid_t == pid
+    && row[kCGWindowLayer as String] as? Int == 0
+  {
+    guard let bounds = row[kCGWindowBounds as String] as? [String: CGFloat],
+      (bounds["Width"] ?? 0) > 5, (bounds["Height"] ?? 0) > 5,
+      (row[kCGWindowAlpha as String] as? Double ?? 1) > 0
+    else { continue }
+    return row[kCGWindowNumber as String] as? CGWindowID
+  }
+  return nil
+}
+func frontFilter(_ pid: pid_t, _ id: CGWindowID) async throws -> SCContentFilter {
+  let all = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+  guard
+    let window = all.windows.first(where: {
+      $0.windowID == id && $0.owningApplication?.processID == pid && $0.isOnScreen
+        && $0.windowLayer == 0
+    })
+  else { throw Failure("The window closed or was hidden.") }
+  return SCContentFilter(desktopIndependentWindow: window)
+}
+func screenshot(_ filter: SCContentFilter) async throws -> CGImage {
+  guard filter.style == .window else { throw Failure("Choose a single window.") }
+  let c = SCStreamConfiguration()
+  let rect = filter.contentRect
+  let factor = min(CGFloat(filter.pointPixelScale), 4096 / max(1, rect.width, rect.height))
+  c.width = Int((rect.width * factor).rounded())
+  c.height = Int((rect.height * factor).rounded())
+  guard c.width > 1, c.height > 1 else { throw Failure("Couldn’t determine the window size.") }
+  c.showsCursor = false
+  c.ignoreShadowsSingleWindow = true
+  c.captureResolution = .best
+  return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: c)
+}
+func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
+  guard AXIsProcessTrusted(), app.isActive, windowID(app.processIdentifier) == id,
+    let win = element(appRoot(app), "AXFocusedWindow"),
+    let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+    let title = rows.first?[kCGWindowName as String] as? String, !title.isEmpty,
+    field(win, "AXTitle") == title
+  else { return nil }
+  var parts = [String]()
+  var total = 0
+  var visited = 0
+  let until = Date().addingTimeInterval(1)
+  func visit(_ e: AXUIElement, _ depth: Int) {
+    guard depth < 30, visited < 800, total < 10000, Date() < until else { return }
+    visited += 1
+    let role = field(e, "AXRole")
+    if ["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField"].contains(role)
+      || field(e, "AXSubrole") == "AXSecureTextField"
+    {
+      return
+    }
+    if role == "AXStaticText" {
+      let text = field(e, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+      if !text.isEmpty {
+        parts.append(String(text.prefix(10000 - total)))
+        total += text.count
+      }
+    } else {
+      for child in ax(e, "AXChildren") as? [AXUIElement] ?? [] { visit(child, depth + 1) }
+    }
+  }
+  visit(win, 0)
+  guard app.isActive, windowID(app.processIdentifier) == id,
+    element(appRoot(app), "AXFocusedWindow") == win
+  else { return nil }
+  return parts.isEmpty ? nil : parts.joined(separator: "\n")
+}
+@MainActor func alert(_ title: String, _ message: String) {
+  let a = NSAlert()
+  a.messageText = title
+  a.informativeText = message
+  a.addButton(withTitle: "OK")
+  NSApp.activate(ignoringOtherApps: true)
+  a.runModal()
+}
+
+// A visible appendix travels with the screenshot even when the host re-encodes PNGs.
+@MainActor func appendix(_ image: CGImage, _ text: String) -> CGImage? {
+  let width = max(900, image.width)
+  let paragraph = NSMutableParagraphStyle()
+  paragraph.lineBreakMode = .byCharWrapping
+  let content = NSAttributedString(
+    string: text,
+    attributes: [
+      .font: NSFont.systemFont(ofSize: 20), .foregroundColor: NSColor.black,
+      .paragraphStyle: paragraph,
+    ])
+  let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+  let size = NSSize(width: width - 48, height: 20000)
+  let h = Int(ceil(content.boundingRect(with: size, options: options).height)) + 48
+  guard h < 20000, width * (image.height + h) <= 32_000_000,
+    let ctx = CGContext(
+      data: nil, width: width, height: image.height + h, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+  else { return nil }
+  ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+  ctx.fill(CGRect(x: 0, y: 0, width: width, height: h + image.height))
+  ctx.draw(
+    image, in: CGRect(x: (width - image.width) / 2, y: h, width: image.width, height: image.height))
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+  content.draw(with: NSRect(x: 24, y: 24, width: width - 48, height: h - 48), options: options)
+  NSGraphicsContext.restoreGraphicsState()
+  return ctx.makeImage()
+}
+
+@MainActor func preview(_ image: CGImage, _ text: String?) throws -> CGImage {
+  guard let text else { return image }
+  let a = NSAlert()
+  a.messageText = "Window text"
+  a.informativeText =
+    "This may include offscreen information. If you approve it, the text will appear below the screenshot in the same image."
+  let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 220))
+  let view = NSTextView(frame: scroll.bounds)
+  view.isEditable = false
+  view.string = text
+  scroll.documentView = view
+  scroll.hasVerticalScroller = true
+  a.accessoryView = scroll
+  a.addButton(withTitle: "Image only")
+  a.addButton(withTitle: "Include text")
+  a.addButton(withTitle: "Cancel")
+  NSApp.activate(ignoringOtherApps: true)
+  switch a.runModal() {
+  case .alertFirstButtonReturn: return image
+  case .alertSecondButtonReturn:
+    guard let combined = appendix(image, text) else {
+      throw Failure("The text didn’t fit. Turn off text preview and try again.")
+    }
+    return combined
+  default: throw CancellationError()
+  }
+}
+@MainActor func deliver(
+  _ image: CGImage, _ text: String?, _ settings: [String: Any],
+  pinned: CaptureSnapshot?
+) async throws {
+  let output: CGImage
+  do { output = try preview(image, text) } catch is CancellationError { return }
+  guard let data = NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
+  else { throw Failure("Couldn’t create the PNG.") }
+  let board = NSPasteboard.general
+  board.clearContents()
+  guard board.setData(data, forType: .png) else { throw Failure("Couldn’t copy the screenshot to the clipboard.") }
+  let target = PasteMode(rawValue: settings["target"] as? String ?? "current") ?? .copy
+  let change = board.changeCount
+  var uncertain = false
+  var reason = DeliveryStage.snapshot
+  let sent = await paste(
+    target, change, pinned, stage: { reason = $0 }, unconfirmed: { uncertain = true })
+  if target != .copy {
+    (sent ? DeliveryStage.attached : uncertain ? .unconfirmed : reason).record()
+  }
+  if uncertain {
+    alert("Couldn’t verify the attachment", "Check the images in your draft before pasting again.")
+    return
+  }
+  if !sent && target != .copy {
+    if board.changeCount != change {
+      alert("Clipboard changed", "Something else was copied. The screenshot wasn’t attached.")
+      return
+    }
+    let message =
+      !AXIsProcessTrusted() || !CGPreflightPostEventAccess()
+      ? "Allow Accessibility for automatic pasting. You can press ⌘V in your chat."
+      : reason.rawValue + " Press ⌘V in the chat you want to use."
+    let wasActive = orca?.isActive == true
+    alert("Screenshot copied to clipboard", message)
+    if wasActive { orca?.activate(options: []) }
+  }
+}
+struct Trigger {
+  var locked = false
+  mutating func fire(_ flags: UInt64, _ alternate: Bool) -> Bool {
+    // NX_DEVICELCMDKEYMASK and NX_DEVICERCMDKEYMASK. Never read typed keys.
+    if flags & 0x1c0000 == 0 { locked = false }
+    let match =
+      alternate
+      ? flags & 0x1e0000 == 0x1c0000 : flags & 0x18 == 0x18 && flags & 0x1e0000 == 0x100000
+    if !match || locked { return false }
+    locked = true
+    return true
+  }
+}
+@MainActor final class Listener: NSObject, SCContentSharingPickerObserver {
+  var trigger = Trigger(), busy = false, settings = options(), tick = 0
+  var selection: CaptureSnapshot?
+  var item: NSStatusItem?
+  let source = CommandLine.arguments.last!
+  func start() {
+    guard !alive(), orca != nil else { exit(0) }
+    do { try String(getpid()).write(to: session, atomically: true, encoding: .utf8) } catch {
+      exit(1)
+    }
+    let bar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    bar.button?.image =
+      NSImage(systemSymbolName: "macwindow.badge.plus", accessibilityDescription: "AppShot for Orca")
+      ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: "AppShot for Orca")
+    bar.button?.toolTip = "AppShot for Orca"
+    let menu = NSMenu()
+    for (name, action) in [("Choose window…", #selector(pick)), ("Disable shortcut", #selector(stop))]
+    {
+      menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
+    }
+    bar.menu = menu
+    item = bar
+    Timer.scheduledTimer(withTimeInterval: 0.035, repeats: true) { _ in
+      MainActor.assumeIsolated { self.poll() }
+    }.tolerance = 0.008
+  }
+  @objc func stop() {
+    if (try? String(contentsOf: session, encoding: .utf8)) == String(getpid()) {
+      try? FileManager.default.removeItem(at: session)
+    }
+    exit(0)
+  }
+  func poll() {
+    tick += 1
+    if tick % 8 == 0 {
+      let request = cache.appendingPathComponent("pick-request")
+      if let token = try? String(contentsOf: request, encoding: .utf8) {
+        try? FileManager.default.removeItem(at: request)
+        if token == String(getpid()), !busy { pick() }
+      }
+      guard (try? String(contentsOf: session, encoding: .utf8)) == String(getpid()),
+        FileManager.default.fileExists(atPath: source), orca != nil
+      else {
+        stop()
+        return
+      }
+      if tick % 32 == 0 {
+        if !busy { settings = options() }
+        if !busy, let a = orca, a.isActive, AXIsProcessTrusted(), let e = focused(appRoot(a)) {
+          let id = ChatLayout.read()?.last
+          if lastField != e || lastDestination != id {
+            lastShot = nil
+            lastChat = Date()
+          } else if CGEventSource.secondsSinceLastEventType(
+            .combinedSessionState, eventType: .keyDown) < 1.2
+            || CGEventSource.secondsSinceLastEventType(
+              .combinedSessionState, eventType: .leftMouseDown) < 1.2
+          {
+            lastChat = Date()
+          }
+          lastDestination = id
+          lastField = e
+        }
+      }
+    }
+    let flags = CGEventSource.flagsState(.combinedSessionState).rawValue
+    guard trigger.fire(flags, settings["shortcut"] as? String == "alternate"), !busy,
+      let app = wm.frontmostApplication, app.processIdentifier != getpid()
+    else { return }
+    guard CGPreflightScreenCaptureAccess() else {
+      if !CGRequestScreenCaptureAccess() {
+        alert(
+          "Screen recording permission required",
+          "Open System Settings → Privacy & Security → Screen & System Audio Recording."
+        )
+      }
+      return
+    }
+    let destination = CaptureSnapshot.read()
+    let pid = app.processIdentifier
+    guard let id = windowID(pid) else {
+      alert("Window not found", "Bring the app window to the front and try again.")
+      return
+    }
+    busy = true
+    Task {
+      defer { busy = false }
+      do {
+        let filter = try await frontFilter(pid, id)
+        guard app.isActive, windowID(pid) == id else { throw Failure("The selected window changed.") }
+        let image = try await screenshot(filter)
+        let text = settings["text"] as? Bool == true ? accessible(app, id) : nil
+        for _ in 0..<100 {
+          if CGEventSource.flagsState(.combinedSessionState).rawValue & 0x1c0000 == 0 { break }
+          await pause(25)
+        }
+        guard app.isActive, windowID(pid) == id else {
+          throw Failure("The window changed. The screenshot wasn’t attached.")
+        }
+        try await deliver(image, text, settings, pinned: destination)
+      } catch { alert("Window capture failed", error.localizedDescription) }
+    }
+  }
+  @objc func pick() {
+    guard !busy else { return }
+    busy = true
+    settings = options()
+    selection = CaptureSnapshot.read()
+    let picker = SCContentSharingPicker.shared
+    var cfg = SCContentSharingPickerConfiguration()
+    cfg.allowedPickerModes = [.singleWindow]
+    picker.defaultConfiguration = cfg
+    picker.add(self)
+    picker.isActive = true
+    picker.present(using: .window)
+  }
+  func finish() {
+    let picker = SCContentSharingPicker.shared
+    picker.remove(self)
+    picker.isActive = false
+    busy = false
+    if mode == "pick" { exit(0) }
+  }
+  nonisolated func contentSharingPicker(
+    _ picker: SCContentSharingPicker, didCancelFor stream: SCStream?
+  ) {
+    Task { @MainActor in self.finish() }
+  }
+  nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
+    Task { @MainActor in
+      alert("Couldn’t open the window picker", error.localizedDescription)
+      self.finish()
+    }
+  }
+  nonisolated func contentSharingPicker(
+    _ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?
+  ) {
+    Task { @MainActor in
+      do {
+        let img = try await screenshot(filter)
+        try await deliver(img, nil, self.settings, pinned: self.selection)
+      } catch { alert("Window capture failed", error.localizedDescription) }
+      self.finish()
+    }
+  }
+}
+@MainActor func testWindow() async throws {
+  guard CGPreflightScreenCaptureAccess() else {
+    throw Failure("Allow screen recording to run the test.")
+  }
+  let w = NSWindow(
+    contentRect: NSRect(x: 80, y: 80, width: 320, height: 180), styleMask: .borderless,
+    backing: .buffered, defer: false)
+  w.backgroundColor = NSColor.systemRed
+  w.hasShadow = false
+  w.isReleasedWhenClosed = false
+  let block = NSView(frame: NSRect(x: 160, y: 0, width: 160, height: 180))
+  block.wantsLayer = true
+  block.layer?.backgroundColor = NSColor.systemBlue.cgColor
+  w.contentView!.addSubview(block)
+  w.orderFrontRegardless()
+  w.display()
+  defer { w.orderOut(nil) }
+  await pause(450)
+  let filter = try await frontFilter(getpid(), CGWindowID(w.windowNumber))
+  let img = try await screenshot(filter)
+  guard let combined = appendix(img, "Window text test"), combined.height > img.height,
+    combined.width >= img.width
+  else { throw Failure("The image and text test failed.") }
+  let rep = NSBitmapImageRep(cgImage: img)
+  guard abs(Double(img.width) / Double(img.height) - 16 / 9.0) < 0.02,
+    let a = rep.colorAt(x: img.width / 4, y: img.height / 2)?.usingColorSpace(.sRGB),
+    let b = rep.colorAt(x: 3 * img.width / 4, y: img.height / 2)?.usingColorSpace(.sRGB),
+    a.redComponent > a.blueComponent, b.blueComponent > b.redComponent
+  else { throw Failure("The color or size test failed.") }
+  print("Single-window test passed · \(img.width) × \(img.height) · both colors verified.")
+}
+func unitTests() {
+  var t = Trigger()
+  precondition(!t.fire(0x100008, false) && t.fire(0x100018, false))
+  precondition(!t.fire(0x100018, false) && !t.fire(0x100010, false) && !t.fire(0x100018, false))
+  precondition(!t.fire(0, false) && t.fire(0x1c0000, true))
+  precondition(isEmptyDraft("Ask anything\n", "Ask anything"))
+  precondition(!isEmptyDraft("Image #1", "Ask anything"))
+  let now = Date()
+  precondition(!wantsNew(.current, nil, nil, now))
+  precondition(wantsNew(.auto, now.addingTimeInterval(-60), nil, now))
+  precondition(!wantsNew(.auto, now.addingTimeInterval(-59), nil, now))
+  precondition(!wantsNew(.new, nil, now.addingTimeInterval(-30), now))
+  precondition(wantsNew(.new, now, nil, now))
+  print("Shortcut and destination checks passed.")
+}
+// CLI entry point
+if mode == "unit" {
+  unitTests()
+  exit(0)
+}
+if mode == "status" {
+  var info: [String: Any] = [
+    "running": alive(), "screen": CGPreflightScreenCaptureAccess(), "ax": AXIsProcessTrusted(),
+    "post": CGPreflightPostEventAccess(),
+  ]
+  if let t = ChatLayout.read()?.last { info["targetID"] = String(t.orcaSessionId.prefix(8)) }
+  print(String(data: try! JSONSerialization.data(withJSONObject: info), encoding: .utf8)!)
+  exit(0)
+}
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let listener = MainActor.assumeIsolated { Listener() }
+Task { @MainActor in
+  switch mode {
+  case "test":
+    do {
+      try await testWindow()
+      exit(0)
+    } catch {
+      print(error.localizedDescription)
+      exit(1)
+    }
+  case "start": listener.start()
+  case "pick": listener.pick()
+  case "permissions":
+    if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+    if !AXIsProcessTrusted() {
+      _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+    print("Refresh the status after changing permissions.")
+    exit(0)
+  default: exit(2)
+  }
+}
+app.run()

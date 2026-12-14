@@ -1,0 +1,54 @@
+import { atom, Badge, Button, Heading, plugin, read, Row, set, Stack, Text, settings, Separator, Switch, Select, type PanelContext } from 'orca'
+
+type Info={targetID?:string,running?:boolean,screen?:boolean,ax?:boolean,post?:boolean,error?:string,note?:string}
+const state=atom<Info>({})
+const pending=atom('')
+const prefs=atom<Record<string,unknown>>({})
+async function refresh(){set(prefs,await settings.get())}
+async function act(action:string){
+  if(read(pending))return
+  set(pending,action)
+  try{
+    const info=await plugin.request(action,undefined,{timeoutMs:120000})
+    set(state,info as Info)
+  }catch(e){set(state,{error:String(e)})}
+  finally{set(pending,'')}
+}
+export function setup(ctx:PanelContext){
+  ctx.subscriptions.push(settings.onDidChange(()=>void refresh()))
+  void refresh()
+  void act('status')
+}
+export default function Panel(){
+  const info=read(state),busy=!!read(pending),opt=read(prefs)
+  const enabled=!!info.running,ready=info.ax && info.post
+  const keys=opt.shortcut==='alternate'?'⌃ ⌥ ⌘':'Left ⌘ and Right ⌘'
+  return <Stack gap="md">
+    <Row justify="between"><Heading>AppShot for Orca</Heading><Badge tone="accent">{busy?'Working…':enabled?'On':'Off'}</Badge></Row>
+    <Text>Bring a window to the front. Press {keys} together, then release.</Text>
+    <Button disabled={busy} onPress={()=>act(enabled?'stop':'start')}>{enabled?'Disable shortcut':'Enable shortcut'}</Button>
+    <Button variant="ghost" disabled={busy} onPress={()=>act('pick')}>Choose window · ⌘⌥⇧P</Button>
+    <Separator/>
+    <Select label="Chat destination" value={String(opt.target??'current')} options={[
+      {value:'current',label:'Selected chat'},{value:'auto',label:'Automatic · 60 sec'},
+      {value:'new',label:'New agent tab'},{value:'copy',label:'Clipboard only'}
+    ]} onChange={v=>settings.set('target',v)}/>
+    {opt.target==='current'?<Text muted size="xs">Uses the selected Orca chat, even when tabs share a name.{info.targetID?' Last checked · '+info.targetID:''}</Text>:null}
+    {opt.target==='new'||opt.target==='auto'?<Text muted size="xs">New tabs use Orca’s ⌘⌥T shortcut. AppShot checks the destination before pasting.</Text>:null}
+    <Select label="Global shortcut" value={String(opt.shortcut??'both')} options={[{value:'both',label:'Left ⌘ + Right ⌘'},{value:'alternate',label:'⌃ ⌥ ⌘'}]} onChange={v=>settings.set('shortcut',v)}/>
+    <Switch label="Preview window text" checked={opt.text===true} onChange={v=>settings.set('text',v)}/>
+    <Text muted size="xs">Shortcut captures may include offscreen text. Review it before adding it below the screenshot.</Text>
+    <Separator/>
+    <Heading>Mac permissions</Heading>
+    {info.screen!==undefined?<Stack gap="xs">
+      <Text>Screen recording · {info.screen?'On':'Permission required'}</Text>
+      <Text>Accessibility · {ready?'On':'Permission required'}</Text>
+      {!ready?<Text muted>Allow Accessibility to paste automatically, or press ⌘V in Orca.</Text>:null}
+      {!ready||!info.screen?<Button disabled={busy} onPress={()=>act('permissions')}>Request permissions</Button>:null}
+    </Stack>:null}
+    <Row><Button variant="ghost" disabled={busy} onPress={()=>act('status')}>Refresh</Button>
+    <Button disabled={busy||!info.screen} onPress={()=>act('test')}>Test capture</Button></Row>
+    {info.error||info.note?<Text>{info.error||info.note}</Text>:null}
+    <Text muted size="xs">Captures replace your clipboard. AppShot never sends messages. You can disable the shortcut in the Mac menu bar.</Text>
+  </Stack>
+}
