@@ -169,6 +169,11 @@ struct ChatLayout {
   let workspace: String
   let group: LayoutGroup
   let tabs: [LayoutTab]
+  // A split view keeps several tab groups side by side. `group` is the active one;
+  // the rest are carried so the selection of every group can be verified.
+  var otherGroups: [LayoutGroup] = []
+  var groups: [LayoutGroup] { [group] + otherGroups }
+  func group(id: String) -> LayoutGroup? { groups.first { $0.id == id } }
   var active: LayoutTab? { tabs.first { $0.id == group.activeTabId } }
   var last: ChatTarget? {
     guard let current = active else { return nil }
@@ -220,13 +225,33 @@ struct ChatLayout {
     }
     guard let work: String = part(["activeWorktreeId"]),
       let selected: String = part(["activeGroupIdByWorktree", work]),
-      let groups: [LayoutGroup] = part(["tabGroups", work]), groups.count == 1,
-      let g = groups.first(where: { $0.id == selected }),
+      let groups: [LayoutGroup] = part(["tabGroups", work]),
       let all: [LayoutTab] = part(["unifiedTabs", work])
     else { return nil }
-    let order = g.tabOrder.compactMap { id in all.first { $0.id == id && $0.groupId == selected } }
-    guard order.count == g.tabOrder.count else { return nil }
-    return ChatLayout(workspace: work, group: g, tabs: order)
+    // Flatten every group's tabs in database order so the list lines up with the
+    // visible tab strip. A single group produces exactly the previous ordering.
+    // Orca also keeps empty-title previews (e.g. branch-diff tabs) in the tab
+    // order without rendering them in the strip; drop those so the layout stays
+    // aligned with what is visible. Chats and titled tabs are always kept.
+    var order = [LayoutTab]()
+    var shown = [LayoutGroup]()
+    for group in groups {
+      let inGroup =
+        group.tabOrder.compactMap { id in all.first { $0.id == id && $0.groupId == group.id } }
+      guard inGroup.count == group.tabOrder.count else { return nil }
+      let rendered = inGroup.filter { !$0.title.isEmpty || $0.chat }
+      let renderedIds = Set(rendered.map { $0.id })
+      shown.append(
+        LayoutGroup(
+          id: group.id, activeTabId: group.activeTabId,
+          tabOrder: group.tabOrder.filter { renderedIds.contains($0) },
+          recentTabIds: group.recentTabIds))
+      order.append(contentsOf: rendered)
+    }
+    guard let g = shown.first(where: { $0.id == selected }) else { return nil }
+    return ChatLayout(
+      workspace: work, group: g, tabs: order,
+      otherGroups: shown.filter { $0.id != g.id })
   }
 }
 
@@ -284,7 +309,7 @@ func matchSession(
   -> SessionMatch
 {
   guard let i = layout.index(target), let active = layout.active else { return .wrong }
-  guard tabs.count == layout.tabs.count, tabs.filter({ $0.selected }).count == 1,
+  guard tabs.count == layout.tabs.count,
     !layout.tabs[i].title.isEmpty, tabs[i].title == layout.tabs[i].title,
     CaptureAnchor.aligned(layout, tabs)
   else { return .waiting }
@@ -306,11 +331,12 @@ struct CaptureAnchor {
   let nodes: [AXUIElement]
 
   static func aligned(_ l: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
-    guard !tabs.isEmpty, tabs.count == l.tabs.count, tabs.filter({ $0.selected }).count == 1 else {
-      return false
-    }
+    guard !tabs.isEmpty, tabs.count == l.tabs.count else { return false }
+    // Each group contributes one active tab. A visible tab is selected exactly when
+    // it is the active tab of its own group, so split views stay verifiable.
     return zip(l.tabs, tabs).allSatisfy { t, v in
-      v.selected == (t.id == l.group.activeTabId) && (!t.chat || t.title == v.title)
+      let activeId = l.group(id: t.groupId)?.activeTabId
+      return v.selected == (activeId != nil && t.id == activeId) && (!t.chat || t.title == v.title)
     }
   }
 
@@ -382,18 +408,32 @@ struct CaptureSnapshot {
       Thread.sleep(forTimeInterval: 0.05)
       tabs = visibleTabs(root)
     }
-    guard tabs.filter({ $0.selected }).count == 1 else { return nil }
     let l = layoutReader()
+    guard targetTab(tabs, l) != nil else { return nil }
     let input = composer(root)
     guard element(root, "AXFocusedWindow") == win else { return nil }
     return pin(window: win, tabs: tabs, layout: l, input: input)
   }
 
+  // The capture target is the selected tab of the active group. A single visible
+  // selection is used as-is. Several selections mean a split view, where each group
+  // selects one tab; only the database can say which group is active, so it fixes
+  // the target's position in the flattened tab list.
+  static func targetTab(_ tabs: [VisibleTab], _ layout: ChatLayout?) -> VisibleTab? {
+    let selected = tabs.filter { $0.selected }
+    guard let first = selected.first else { return nil }
+    if selected.count == 1 { return first }
+    guard let layout, let last = layout.last, let i = layout.index(last), i < tabs.count else {
+      return nil
+    }
+    let candidate = tabs[i]
+    return candidate.selected ? candidate : nil
+  }
+
   static func pin(window: AXUIElement, tabs: [VisibleTab], layout: ChatLayout?, input: AXUIElement?)
     -> CaptureSnapshot?
   {
-    guard tabs.filter({ $0.selected }).count == 1, let chosen = tabs.first(where: { $0.selected })
-    else { return nil }
+    guard let chosen = targetTab(tabs, layout) else { return nil }
     let nodes = tabs.map { $0.node }
     // The workspace database can still describe the previous window. Never restore from it.
     let anchor = layout.flatMap { l -> CaptureAnchor? in
@@ -406,7 +446,7 @@ struct CaptureSnapshot {
 
   func pendingSelection(_ tabs: [VisibleTab], _ layout: ChatLayout?, _ box: AXUIElement?) -> Bool? {
     guard tabs.map({ $0.node }) == nodes,
-      tabs.filter({ $0.selected }).map({ $0.node }) == [selected]
+      tabs.contains(where: { $0.selected && $0.node == selected })
     else { return false }
     if let input, let box, input != box { return false }
     guard let box else { return nil }
@@ -432,7 +472,7 @@ struct CaptureSnapshot {
       return CaptureAnchor.aligned(layout, tabs)
     }
     guard layout.tabs.count == tabs.count, let pin = layout.last, let i = layout.index(pin),
-      tabs.filter({ $0.selected }).count == 1, tabs[i].selected
+      tabs[i].selected
     else { return false }
     return active.title.isEmpty || active.title == tabs[i].title
   }
@@ -440,7 +480,7 @@ struct CaptureSnapshot {
   func stillSelected(_ tabs: [VisibleTab], _ layout: ChatLayout?, _ currentInput: AXUIElement?)
     -> Bool
   {
-    guard tabs.filter({ $0.selected }).map({ $0.node }) == [selected]
+    guard tabs.contains(where: { $0.selected && $0.node == selected })
     else { return false }
     if let layout {
       guard layout.active?.chat == true, Self.agrees(layout, tabs) else { return false }
@@ -902,6 +942,44 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   default: throw CancellationError()
   }
 }
+// Writes the validation state at the moment a delivery fails, so the exact cause
+// can be read from ~/Library/Caches/local.pencere/last-failure.
+@MainActor func captureFailure(_ reason: DeliveryStage, _ pinned: CaptureSnapshot?) {
+  guard let app = orca else { return }
+  let root = appRoot(app)
+  AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+  let layout = ChatLayout.read()
+  let tabs = visibleTabs(root)
+  let box = composer(root)
+  var lines = [String]()
+  lines.append("reason=\(reason)")
+  lines.append(
+    "pinned=\(pinned != nil) anchor=\(pinned?.anchor != nil) input=\(pinned?.input != nil) "
+      + "last=\(pinned?.last.map { String($0.orcaSessionId.prefix(8)) } ?? "nil")")
+  if let l = layout {
+    lines.append(
+      "layout=ok groups=\(l.groups.count) tabs=\(l.tabs.count) "
+        + "active='\(l.active?.title ?? "?")' chat=\(l.active?.chat ?? false)")
+    for (i, t) in l.tabs.enumerated() {
+      lines.append(
+        "  dbTab[\(i)] group=\(t.groupId.prefix(8)) chat=\(t.chat) "
+          + "active=\(t.id == l.group.activeTabId) title='\(t.title.prefix(45))'")
+    }
+    lines.append("agrees=\(CaptureSnapshot.agrees(l, tabs))")
+    if let pinned {
+      let ps = pinned.pendingSelection(tabs, l, box)
+      lines.append("pendingSelection=\(ps.map { String($0) } ?? "nil")")
+    }
+  } else {
+    lines.append("layout=nil")
+  }
+  lines.append("visibleTabs=\(tabs.count) selected=\(tabs.filter { $0.selected }.count) composer=\(box != nil)")
+  for (i, t) in tabs.enumerated() {
+    lines.append("  tab[\(i)] sel=\(t.selected) title='\(t.title.prefix(40))'")
+  }
+  try? lines.joined(separator: "\n").write(
+    to: cache.appendingPathComponent("last-failure"), atomically: true, encoding: .utf8)
+}
 @MainActor func deliver(
   _ image: CGImage, _ text: String?, _ settings: [String: Any],
   pinned: CaptureSnapshot?
@@ -921,6 +999,9 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
     target, change, pinned, stage: { reason = $0 }, unconfirmed: { uncertain = true })
   if target != .copy {
     (sent ? DeliveryStage.attached : uncertain ? .unconfirmed : reason).record()
+  }
+  if !sent && !uncertain {
+    captureFailure(reason, pinned)
   }
   if uncertain {
     alert("Couldn’t verify the attachment", "Check the images in your draft before pasting again.")
