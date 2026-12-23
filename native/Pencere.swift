@@ -303,43 +303,175 @@ enum SessionMatch: Equatable {
   case ready, waiting, wrong
   case select(Int)
 }
-// Orca decorates some tab titles in the UI while storing the plain title: a
-// fork of a chat is shown as "Fork: <title>". Identity checks compare titles
-// through this helper so decorated tabs stay verifiable.
-func titleMatches(_ stored: String, _ visible: String) -> Bool {
-  stored == visible || visible == "Fork: " + stored
-}
-func matchSession(
-  _ target: ChatTarget, _ layout: ChatLayout, _ tabs: [VisibleTab], requested: Bool
-)
-  -> SessionMatch
-{
-  guard let i = layout.index(target), let active = layout.active else { return .wrong }
-  guard tabs.count == layout.tabs.count,
-    !layout.tabs[i].title.isEmpty, titleMatches(layout.tabs[i].title, tabs[i].title),
-    CaptureAnchor.aligned(layout, tabs)
-  else { return .waiting }
-  if active.chat {
-    guard active.entityId == target.orcaSessionId else { return .wrong }
-    return tabs[i].selected ? .ready : .waiting
-  }
-  guard tabs.filter({ $0.title == tabs[i].title }).count == 1, layout.last == target,
-    let j = layout.tabs.firstIndex(where: { $0.id == active.id }),
-    tabs[j].selected, !requested
-  else { return .waiting }
-  return .select(i)
-}
-// Bind both the persisted identity and the live AX objects before leaving the source app.
-// A stale database snapshot alone cannot identify a same-title replacement tab.
-struct CaptureAnchor {
-  let window: AXUIElement
-  let layout: ChatLayout
-  let nodes: [AXUIElement]
 
+// ChatIdentity owns a single concept: "is the selected tab really the target
+// chat?" It resolves a target to a visible tab, pins the identity at capture
+// time, and verifies that the pinned identity still holds. The title rule
+// ("Fork: " decoration), per-group selection alignment, AX node identity and
+// localized-title subtleties all live here, behind a small interface.
+enum ChatIdentity {
+  // MARK: Interface
+
+  // Routing: where is the target, and can it be reached?
+  static func resolve(
+    _ target: ChatTarget, _ layout: ChatLayout, _ tabs: [VisibleTab], requested: Bool
+  ) -> SessionMatch {
+    guard let i = layout.index(target), let active = layout.active else { return .wrong }
+    guard tabs.count == layout.tabs.count,
+      !layout.tabs[i].title.isEmpty, titleMatches(layout.tabs[i].title, tabs[i].title),
+      aligned(layout, tabs)
+    else { return .waiting }
+    if active.chat {
+      guard active.entityId == target.orcaSessionId else { return .wrong }
+      return tabs[i].selected ? .ready : .waiting
+    }
+    guard tabs.filter({ $0.title == tabs[i].title }).count == 1, layout.last == target,
+      let j = layout.tabs.firstIndex(where: { $0.id == active.id }),
+      tabs[j].selected, !requested
+    else { return .waiting }
+    return .select(i)
+  }
+
+  // Capture: bind the persisted identity and the live AX objects before leaving
+  // the source app. A stale database snapshot alone cannot identify a
+  // same-title replacement tab.
+  static func pin(
+    window: AXUIElement, tabs: [VisibleTab], layout: ChatLayout?, input: AXUIElement?
+  ) -> Pinned? {
+    guard let chosen = targetTab(tabs, layout) else { return nil }
+    let nodes = tabs.map { $0.node }
+    // The workspace database can still describe the previous window. Never restore from it.
+    let anchor = layout.flatMap { l -> Anchor? in
+      guard agrees(l, tabs), !(input != nil && l.active?.chat != true) else { return nil }
+      return Anchor(window: window, layout: l, nodes: nodes)
+    }
+    return Pinned(
+      window: window, anchor: anchor, selected: chosen.node, input: input, nodes: nodes,
+      initialLayout: layout)
+  }
+
+  // Capture adapter: read the live accessibility tree and the workspace layout,
+  // then pin the identity. Kept apart from the pure identity decisions above.
+  static func capture(layoutReader: () -> ChatLayout? = ChatLayout.read) -> Pinned? {
+    guard AXIsProcessTrusted(), let app = orca else { return nil }
+    let root = appRoot(app)
+    AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    guard let win = element(root, "AXFocusedWindow") else { return nil }
+    var tabs = visibleTabs(root)
+    // Electron may still be exposing its accessibility tree after AX is enabled.
+    for _ in 0..<3 where tabs.isEmpty {
+      guard element(root, "AXFocusedWindow") == win else { return nil }
+      Thread.sleep(forTimeInterval: 0.05)
+      tabs = visibleTabs(root)
+    }
+    let l = layoutReader()
+    guard targetTab(tabs, l) != nil else { return nil }
+    let input = composer(root)
+    guard element(root, "AXFocusedWindow") == win else { return nil }
+    return pin(window: win, tabs: tabs, layout: l, input: input)
+  }
+
+  // The verification result for a pinned identity. `undetermined` means the live
+  // state is still settling (for example the workspace database lags behind);
+  // the caller should retry the observation, not treat it as a failure.
+  enum Outcome: Equatable {
+    case confirmed, undetermined, lost
+  }
+
+  // A validated identity binding: the database layout and the live AX nodes
+  // pinned together.
+  struct Anchor {
+    let window: AXUIElement
+    let layout: ChatLayout
+    let nodes: [AXUIElement]
+
+    func matches(_ l: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
+      layout.workspace == l.workspace && layout.group.id == l.group.id
+        && layout.group.tabOrder == l.group.tabOrder && nodes == tabs.map { $0.node }
+        && ChatIdentity.aligned(l, tabs)
+    }
+
+    // Exactly one new chat tab appeared and it is the active chat.
+    func addedChat(_ l: ChatLayout, _ tabs: [VisibleTab]) -> ChatTarget? {
+      guard l.workspace == layout.workspace, l.group.id == layout.group.id,
+        l.tabs.count == layout.tabs.count + 1, ChatIdentity.aligned(l, tabs),
+        let active = l.active, active.chat, !layout.tabs.contains(where: { $0.id == active.id }),
+        let target = l.last, let i = l.index(target),
+        !nodes.contains(tabs[i].node),
+        resolve(target, l, tabs, requested: true) == .ready
+      else { return nil }
+      var ids = l.group.tabOrder
+      var live = tabs.map { $0.node }
+      ids.remove(at: i)
+      live.remove(at: i)
+      guard ids == layout.group.tabOrder, live == nodes else { return nil }
+      return target
+    }
+  }
+
+  // The state pinned at capture time. `verify` answers whether the pinned
+  // identity still holds, absorbing the difference between the no-anchor
+  // (UI-only) path and the anchored path.
+  struct Pinned {
+    let window: AXUIElement
+    let anchor: Anchor?
+    let selected: AXUIElement
+    let input: AXUIElement?
+    let nodes: [AXUIElement]
+    var initialLayout: ChatLayout? = nil
+
+    var last: ChatTarget? { anchor?.layout.last }
+
+    func verify(_ layout: ChatLayout?, _ tabs: [VisibleTab], _ composer: AXUIElement?) -> Outcome {
+      // Pin the visible selection before the picker or source application can
+      // change focus.
+      guard tabs.contains(where: { $0.selected && $0.node == selected }) else { return .lost }
+      if let anchor {
+        // Anchored: the database binding verifies the selection. With no layout
+        // available, fall back to node identity and composer stability. It never
+        // presses a tab or opens a new conversation.
+        guard let layout else {
+          return nodes == tabs.map({ $0.node }) && input != nil && input == composer
+            ? .confirmed : .lost
+        }
+        guard layout.active?.chat == true, ChatIdentity.agrees(layout, tabs) else { return .lost }
+        return anchor.layout.last == layout.last
+          && anchor.layout.group.tabOrder == layout.group.tabOrder ? .confirmed : .lost
+      }
+      // No anchor: the UI-only path. A stable, already visible composer and an
+      // unchanged node list are required.
+      guard tabs.map({ $0.node }) == nodes else { return .lost }
+      if let input, let composer, input != composer { return .lost }
+      guard let composer else { return .undetermined }
+      guard let layout else { return input == composer ? .confirmed : .undetermined }
+      guard layout.active?.chat == true else { return .undetermined }
+      // Current chat only. Orca can display a localized title while persisting
+      // another. Require the original composer, tab nodes, selection and session
+      // throughout.
+      if let initialLayout, input == composer, initialLayout.last == layout.last,
+        initialLayout.active?.chat == true, initialLayout.group.tabOrder == layout.group.tabOrder,
+        layout.tabs.count == tabs.count, let target = layout.last,
+        let index = layout.index(target), tabs[index].selected
+      {
+        return .confirmed
+      }
+      return ChatIdentity.agrees(layout, tabs) ? .confirmed : .undetermined
+    }
+  }
+
+  // MARK: Internal implementation
+
+  // Orca decorates some tab titles in the UI while storing the plain title: a
+  // fork of a chat is shown as "Fork: <title>". Identity checks compare titles
+  // through this rule so decorated tabs stay verifiable.
+  static func titleMatches(_ stored: String, _ visible: String) -> Bool {
+    stored == visible || visible == "Fork: " + stored
+  }
+
+  // Each group contributes one active tab. A visible tab is selected exactly when
+  // it is the active tab of its own group, so split views stay verifiable.
   static func aligned(_ l: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
     guard !tabs.isEmpty, tabs.count == l.tabs.count else { return false }
-    // Each group contributes one active tab. A visible tab is selected exactly when
-    // it is the active tab of its own group, so split views stay verifiable.
     return zip(l.tabs, tabs).allSatisfy { t, v in
       let activeId = l.group(id: t.groupId)?.activeTabId
       return v.selected == (activeId != nil && t.id == activeId)
@@ -347,26 +479,31 @@ struct CaptureAnchor {
     }
   }
 
-  func matches(_ l: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
-    layout.workspace == l.workspace && layout.group.id == l.group.id
-      && layout.group.tabOrder == l.group.tabOrder && nodes == tabs.map { $0.node }
-      && Self.aligned(l, tabs)
+  // An unrelated tab can be renamed while a chat is streaming. Its title is not
+  // part of the identity of the selected chat.
+  static func agrees(_ layout: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
+    guard let active = layout.active, active.chat else {
+      return aligned(layout, tabs)
+    }
+    guard layout.tabs.count == tabs.count, let pin = layout.last, let i = layout.index(pin),
+      tabs[i].selected
+    else { return false }
+    return active.title.isEmpty || titleMatches(active.title, tabs[i].title)
   }
 
-  func addedChat(_ l: ChatLayout, _ tabs: [VisibleTab]) -> ChatTarget? {
-    guard l.workspace == layout.workspace, l.group.id == layout.group.id,
-      l.tabs.count == layout.tabs.count + 1, Self.aligned(l, tabs),
-      let active = l.active, active.chat, !layout.tabs.contains(where: { $0.id == active.id }),
-      let target = l.last, let i = l.index(target),
-      !nodes.contains(tabs[i].node),
-      matchSession(target, l, tabs, requested: true) == .ready
-    else { return nil }
-    var ids = l.group.tabOrder
-    var live = tabs.map { $0.node }
-    ids.remove(at: i)
-    live.remove(at: i)
-    guard ids == layout.group.tabOrder, live == nodes else { return nil }
-    return target
+  // The capture target is the selected tab of the active group. A single visible
+  // selection is used as-is. Several selections mean a split view, where each group
+  // selects one tab; only the database can say which group is active, so it fixes
+  // the target's position in the flattened tab list.
+  static func targetTab(_ tabs: [VisibleTab], _ layout: ChatLayout?) -> VisibleTab? {
+    let selected = tabs.filter { $0.selected }
+    guard let first = selected.first else { return nil }
+    if selected.count == 1 { return first }
+    guard let layout, let last = layout.last, let i = layout.index(last), i < tabs.count else {
+      return nil
+    }
+    let candidate = tabs[i]
+    return candidate.selected ? candidate : nil
   }
 }
 
@@ -394,115 +531,9 @@ enum DeliveryStage: String {
       to: cache.appendingPathComponent("last-result"), atomically: true, encoding: .utf8)
   }
 }
-struct CaptureSnapshot {
-  let window: AXUIElement
-  let anchor: CaptureAnchor?
-  let selected: AXUIElement
-  let input: AXUIElement?
-  let nodes: [AXUIElement]
-  var initialLayout: ChatLayout? = nil
-  var last: ChatTarget? { anchor?.layout.last }
-
-  static func read(layoutReader: () -> ChatLayout? = ChatLayout.read) -> CaptureSnapshot? {
-    guard AXIsProcessTrusted(), let app = orca else { return nil }
-    let root = appRoot(app)
-    AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    guard let win = element(root, "AXFocusedWindow") else { return nil }
-    var tabs = visibleTabs(root)
-    // Electron may still be exposing its accessibility tree after AX is enabled.
-    for _ in 0..<3 where tabs.isEmpty {
-      guard element(root, "AXFocusedWindow") == win else { return nil }
-      Thread.sleep(forTimeInterval: 0.05)
-      tabs = visibleTabs(root)
-    }
-    let l = layoutReader()
-    guard targetTab(tabs, l) != nil else { return nil }
-    let input = composer(root)
-    guard element(root, "AXFocusedWindow") == win else { return nil }
-    return pin(window: win, tabs: tabs, layout: l, input: input)
-  }
-
-  // The capture target is the selected tab of the active group. A single visible
-  // selection is used as-is. Several selections mean a split view, where each group
-  // selects one tab; only the database can say which group is active, so it fixes
-  // the target's position in the flattened tab list.
-  static func targetTab(_ tabs: [VisibleTab], _ layout: ChatLayout?) -> VisibleTab? {
-    let selected = tabs.filter { $0.selected }
-    guard let first = selected.first else { return nil }
-    if selected.count == 1 { return first }
-    guard let layout, let last = layout.last, let i = layout.index(last), i < tabs.count else {
-      return nil
-    }
-    let candidate = tabs[i]
-    return candidate.selected ? candidate : nil
-  }
-
-  static func pin(window: AXUIElement, tabs: [VisibleTab], layout: ChatLayout?, input: AXUIElement?)
-    -> CaptureSnapshot?
-  {
-    guard let chosen = targetTab(tabs, layout) else { return nil }
-    let nodes = tabs.map { $0.node }
-    // The workspace database can still describe the previous window. Never restore from it.
-    let anchor = layout.flatMap { l -> CaptureAnchor? in
-      guard Self.agrees(l, tabs), !(input != nil && l.active?.chat != true) else { return nil }
-      return CaptureAnchor(window: window, layout: l, nodes: nodes)
-    }
-    return CaptureSnapshot(
-      window: window, anchor: anchor, selected: chosen.node, input: input, nodes: nodes, initialLayout: layout)
-  }
-
-  func pendingSelection(_ tabs: [VisibleTab], _ layout: ChatLayout?, _ box: AXUIElement?) -> Bool? {
-    guard tabs.map({ $0.node }) == nodes,
-      tabs.contains(where: { $0.selected && $0.node == selected })
-    else { return false }
-    if let input, let box, input != box { return false }
-    guard let box else { return nil }
-    guard let layout else { return input == box ? true : nil }
-    guard layout.active?.chat == true else { return nil }
-    // Current chat only. Orca can display a localized title while persisting another.
-    // Require the original composer, tab nodes, selection and session throughout.
-    if let initialLayout, input == box, initialLayout.last == layout.last,
-      initialLayout.active?.chat == true, initialLayout.group.tabOrder == layout.group.tabOrder,
-      layout.tabs.count == tabs.count, let target = layout.last,
-      let index = layout.index(target), tabs[index].selected
-    {
-      return true
-    }
-    guard Self.agrees(layout, tabs) else { return nil }
-    return true
-  }
-
-  // An unrelated tab can be renamed while a chat is streaming. Its title is not
-  // part of the identity of the selected chat.
-  static func agrees(_ layout: ChatLayout, _ tabs: [VisibleTab]) -> Bool {
-    guard let active = layout.active, active.chat else {
-      return CaptureAnchor.aligned(layout, tabs)
-    }
-    guard layout.tabs.count == tabs.count, let pin = layout.last, let i = layout.index(pin),
-      tabs[i].selected
-    else { return false }
-    return active.title.isEmpty || titleMatches(active.title, tabs[i].title)
-  }
-
-  func stillSelected(_ tabs: [VisibleTab], _ layout: ChatLayout?, _ currentInput: AXUIElement?)
-    -> Bool
-  {
-    guard tabs.contains(where: { $0.selected && $0.node == selected })
-    else { return false }
-    if let layout {
-      guard layout.active?.chat == true, Self.agrees(layout, tabs) else { return false }
-      if let anchor {
-        return anchor.layout.last == layout.last
-          && anchor.layout.group.tabOrder == layout.group.tabOrder
-      }
-    }
-    return tabs.map({ $0.node }) == nodes && input != nil && input == currentInput
-  }
-}
-
-@MainActor func restoreSession(_ anchor: CaptureAnchor, _ root: AXUIElement, _ valid: () -> Bool)
-  async -> Bool
-{
+@MainActor func restoreSession(
+  _ anchor: ChatIdentity.Anchor, _ root: AXUIElement, _ valid: () -> Bool
+) async -> Bool {
   guard let target = anchor.layout.last else { return false }
   var requested = false
   let end = ProcessInfo.processInfo.systemUptime + 2.5
@@ -511,7 +542,7 @@ struct CaptureSnapshot {
     if let layout = ChatLayout.read() {
       let tabs = visibleTabs(root)
       guard tabs.isEmpty || tabs.map({ $0.node }) == anchor.nodes else { return false }
-      switch matchSession(target, layout, tabs, requested: requested) {
+      switch ChatIdentity.resolve(target, layout, tabs, requested: requested) {
       case .ready: return anchor.matches(layout, tabs) && valid()
       case .wrong: return false
       case .waiting: break
@@ -565,7 +596,7 @@ struct PasteUI {
 }
 
 @MainActor func paste(
-  _ target: PasteMode, _ change: Int, _ pinned: CaptureSnapshot?,
+  _ target: PasteMode, _ change: Int, _ pinned: ChatIdentity.Pinned?,
   configure: (inout PasteUI) -> Void = { _ in },
   stage: @escaping (DeliveryStage) -> Void = { _ in }, unconfirmed: @escaping () -> Void = {}
 ) async -> Bool {
@@ -630,24 +661,29 @@ struct PasteUI {
       let tabs = visibleTabs(root)
       if tabs.isEmpty || !tabs.contains(where: { $0.selected }) { return nil }
       if direct {
-        if anchor == nil {
-          let result = snapshot.pendingSelection(tabs, l, composer(root))
-          if result == true, let l {
-            if let destination { return destination.layout.last == l.last }
-            destination = CaptureAnchor(window: snapshot.window, layout: l, nodes: snapshot.nodes)
-          }
-          return result
+        // The composer is only read when the UI-only path or a missing layout needs it.
+        let box = anchor == nil || l == nil ? composer(root) : nil
+        let result = snapshot.verify(l, tabs, box)
+        if result == .confirmed, let l {
+          if let destination { return destination.layout.last == l.last }
+          destination = ChatIdentity.Anchor(
+            window: snapshot.window, layout: l, nodes: snapshot.nodes)
         }
-        return snapshot.stillSelected(tabs, l, l == nil ? composer(root) : nil)
+        switch result {
+        case .confirmed: return true
+        case .undetermined: return nil
+        case .lost: return false
+        }
       }
       guard let destination, let pin = destination.layout.last, let l else { return false }
-      return destination.matches(l, tabs) && matchSession(pin, l, tabs, requested: true) == .ready
+      return destination.matches(l, tabs)
+        && ChatIdentity.resolve(pin, l, tabs, requested: true) == .ready
     },
     newSession: {
       guard let anchor, let l = ChatLayout.read() else { return false }
       let tabs = visibleTabs(root)
       guard anchor.addedChat(l, tabs) != nil, valid() else { return false }
-      destination = CaptureAnchor(window: anchor.window, layout: l, nodes: tabs.map { $0.node })
+      destination = ChatIdentity.Anchor(window: anchor.window, layout: l, nodes: tabs.map { $0.node })
       return true
     }, images: imageCount, stage: stage, unconfirmed: unconfirmed)
   configure(&ui)
@@ -951,7 +987,7 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
 }
 // Writes the validation state at the moment a delivery fails, so the exact cause
 // can be read from ~/Library/Caches/local.pencere/last-failure.
-@MainActor func captureFailure(_ reason: DeliveryStage, _ pinned: CaptureSnapshot?) {
+@MainActor func captureFailure(_ reason: DeliveryStage, _ pinned: ChatIdentity.Pinned?) {
   guard let app = orca else { return }
   let root = appRoot(app)
   AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -972,10 +1008,9 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
         "  dbTab[\(i)] group=\(t.groupId.prefix(8)) chat=\(t.chat) "
           + "active=\(t.id == l.group.activeTabId) title='\(t.title.prefix(45))'")
     }
-    lines.append("agrees=\(CaptureSnapshot.agrees(l, tabs))")
+    lines.append("agrees=\(ChatIdentity.agrees(l, tabs))")
     if let pinned {
-      let ps = pinned.pendingSelection(tabs, l, box)
-      lines.append("pendingSelection=\(ps.map { String($0) } ?? "nil")")
+      lines.append("verify=\(pinned.verify(l, tabs, box))")
     }
   } else {
     lines.append("layout=nil")
@@ -989,7 +1024,7 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
 }
 @MainActor func deliver(
   _ image: CGImage, _ text: String?, _ settings: [String: Any],
-  pinned: CaptureSnapshot?
+  pinned: ChatIdentity.Pinned?
 ) async throws {
   let output: CGImage
   do { output = try preview(image, text) } catch is CancellationError { return }
@@ -1043,7 +1078,7 @@ struct Trigger {
 }
 @MainActor final class Listener: NSObject, SCContentSharingPickerObserver {
   var trigger = Trigger(), busy = false, settings = options(), tick = 0
-  var selection: CaptureSnapshot?
+  var selection: ChatIdentity.Pinned?
   var item: NSStatusItem?
   let source = CommandLine.arguments.last!
   func start() {
@@ -1119,7 +1154,7 @@ struct Trigger {
       }
       return
     }
-    let destination = CaptureSnapshot.read()
+    let destination = ChatIdentity.capture()
     let pid = app.processIdentifier
     guard let id = windowID(pid) else {
       alert("Window not found", "Bring the app window to the front and try again.")
@@ -1148,7 +1183,7 @@ struct Trigger {
     guard !busy else { return }
     busy = true
     settings = options()
-    selection = CaptureSnapshot.read()
+    selection = ChatIdentity.capture()
     let picker = SCContentSharingPicker.shared
     var cfg = SCContentSharingPickerConfiguration()
     cfg.allowedPickerModes = [.singleWindow]

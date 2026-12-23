@@ -1,7 +1,7 @@
 // Compile together with the plugin functions, replacing only its CLI entry point.
 @MainActor func integration(_ pasteToDraft: Bool) async throws {
   let testApp = NSRunningApplication.current
-  let anchor = CaptureSnapshot.read()
+  let anchor = ChatIdentity.capture()
   let pinned = anchor?.last
   let restore = CommandLine.arguments.contains("--restore")
   if pasteToDraft {

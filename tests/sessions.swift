@@ -32,41 +32,44 @@ func verifySessions() {
   let pin = bb.last!
   precondition(aa.last?.orcaSessionId == a && pin.orcaSessionId == b)
   precondition(editor.last == pin)
-  precondition(matchSession(pin, editor, screen(2), requested: false) == .select(1))
-  precondition(matchSession(pin, editor, screen(2), requested: true) == .waiting)
-  precondition(matchSession(pin, bb, screen(1), requested: true) == .ready)
-  precondition(matchSession(pin, aa, screen(0), requested: false) == .wrong)
-  precondition(matchSession(pin, bb, screen(0), requested: false) == .waiting)
+  precondition(ChatIdentity.resolve(pin, editor, screen(2), requested: false) == .select(1))
+  precondition(ChatIdentity.resolve(pin, editor, screen(2), requested: true) == .waiting)
+  precondition(ChatIdentity.resolve(pin, bb, screen(1), requested: true) == .ready)
+  precondition(ChatIdentity.resolve(pin, aa, screen(0), requested: false) == .wrong)
+  precondition(ChatIdentity.resolve(pin, bb, screen(0), requested: false) == .waiting)
   precondition(
-    matchSession(pin, bb, screen(1, ["Two", "Two", "README"]), requested: false) == .waiting)
+    ChatIdentity.resolve(pin, bb, screen(1, ["Two", "Two", "README"]), requested: false) == .waiting)
   precondition(
-    matchSession(pin, layout(second, [second], "other"), screen(1), requested: false) == .wrong)
+    ChatIdentity.resolve(
+      pin, layout(second, [second], "other"), screen(1), requested: false) == .wrong)
   precondition(layout(file, [file]).last == nil)
   let nodes = (20...23).map { AXUIElementCreateApplication(Int32($0)) }
-  let anchor = CaptureAnchor(window: nodes[0], layout: bb, nodes: Array(nodes.prefix(3)))
+  let anchor = ChatIdentity.Anchor(window: nodes[0], layout: bb, nodes: Array(nodes.prefix(3)))
   func visible(_ titles: [String], _ selected: Int) -> [VisibleTab] {
     titles.enumerated().map {
       VisibleTab(node: nodes[$0.offset], title: $0.element, selected: $0.offset == selected)
     }
   }
   let translated = visible(["One", "İki", "README"], 1)
-  let localized = CaptureSnapshot.pin(window: nodes[0], tabs: translated, layout: bb, input: nodes[1])!
+  let localized = ChatIdentity.pin(window: nodes[0], tabs: translated, layout: bb, input: nodes[1])!
   precondition(localized.anchor == nil)
-  precondition(localized.pendingSelection(translated, bb, nodes[1]) == true)
-  precondition(localized.pendingSelection(translated, bb, nodes[2]) == false)
-  precondition(localized.pendingSelection(translated, aa, nodes[1]) != true)
-  precondition(localized.pendingSelection(translated, layout(second, [second], "other"), nodes[1]) != true)
+  precondition(localized.verify(bb, translated, nodes[1]) == .confirmed)
+  precondition(localized.verify(bb, translated, nodes[2]) == .lost)
+  precondition(localized.verify(aa, translated, nodes[1]) != .confirmed)
+  precondition(
+    localized.verify(layout(second, [second], "other"), translated, nodes[1]) != .confirmed)
   print("PASS: localized current chat title requires stable composer and session")
   // A fork of the active chat is displayed as "Fork: <title>" while the database
   // stores the plain title; identity checks must still match the decorated tab.
   let forked = visible(["One", "Fork: Two", "README"], 1)
-  precondition(matchSession(pin, bb, forked, requested: true) == .ready)
-  precondition(CaptureSnapshot.agrees(bb, forked))
-  let forkAnchor = CaptureAnchor(window: nodes[0], layout: bb, nodes: Array(nodes.prefix(3)))
+  precondition(ChatIdentity.resolve(pin, bb, forked, requested: true) == .ready)
+  precondition(ChatIdentity.agrees(bb, forked))
+  let forkAnchor = ChatIdentity.Anchor(window: nodes[0], layout: bb, nodes: Array(nodes.prefix(3)))
   precondition(forkAnchor.matches(bb, forked))
-  precondition(matchSession(pin, bb, visible(["One", "Forked Two", "README"], 1), requested: true)
-    == .waiting)
-  precondition(!CaptureSnapshot.agrees(bb, visible(["One", "Forked Two", "README"], 1)))
+  precondition(
+    ChatIdentity.resolve(pin, bb, visible(["One", "Forked Two", "README"], 1), requested: true)
+      == .waiting)
+  precondition(!ChatIdentity.agrees(bb, visible(["One", "Forked Two", "README"], 1)))
   print("PASS: fork-decorated chat title stays verifiable, other prefixes do not")
   let old = visible(["One", "Two", "README"], 1)
   precondition(anchor.matches(bb, old))
@@ -79,44 +82,49 @@ func verifySessions() {
       id: "group", activeTabId: third.id,
       tabOrder: bb.group.tabOrder + [third.id], recentTabIds: nil), tabs: bb.tabs + [third])
   let fresh = visible(["One", "Two", "README", "Two"], 3)
-  let pending = CaptureSnapshot.pin(window: nodes[0], tabs: fresh, layout: bb, input: nodes[1])!
+  let pending = ChatIdentity.pin(window: nodes[0], tabs: fresh, layout: bb, input: nodes[1])!
   precondition(pending.anchor == nil)
-  precondition(pending.pendingSelection(fresh, bb, nodes[1]) == nil)
-  precondition(pending.pendingSelection(fresh, added, nodes[1]) == true)
-  precondition(pending.pendingSelection(fresh, added, nodes[2]) == false)
+  precondition(pending.verify(bb, fresh, nodes[1]) == .undetermined)
+  precondition(pending.verify(added, fresh, nodes[1]) == .confirmed)
+  precondition(pending.verify(added, fresh, nodes[2]) == .lost)
   precondition(
-    pending.pendingSelection(visible(["One", "Two", "README", "Two"], 1), added, nodes[1]) == false)
+    pending.verify(added, visible(["One", "Two", "README", "Two"], 1), nodes[1]) == .lost)
   precondition(
-    pending.pendingSelection(screen(3, ["One", "Two", "README", "Two"]), added, nodes[1]) == false)
-  let loading = CaptureSnapshot.pin(window: nodes[0], tabs: fresh, layout: nil, input: nil)!
-  precondition(loading.pendingSelection(fresh, nil, nodes[1]) == nil)
-  precondition(loading.pendingSelection(fresh, added, nodes[1]) == true)
+    pending.verify(
+      added, screen(3, ["One", "Two", "README", "Two"]), nodes[1]) == .lost)
+  let loading = ChatIdentity.pin(window: nodes[0], tabs: fresh, layout: nil, input: nil)!
+  precondition(loading.verify(nil, fresh, nodes[1]) == .undetermined)
+  precondition(loading.verify(added, fresh, nodes[1]) == .confirmed)
   print("PASS: delayed workspace state and late composer without retargeting")
-  let duplicateAnchor = CaptureAnchor(window: nodes[0], layout: added, nodes: nodes)
-  let direct = CaptureSnapshot(
+  let duplicateAnchor = ChatIdentity.Anchor(window: nodes[0], layout: added, nodes: nodes)
+  let direct = ChatIdentity.Pinned(
     window: nodes[0], anchor: duplicateAnchor, selected: nodes[3], input: nodes[1], nodes: nodes)
-  precondition(direct.stillSelected(fresh, added, nil))
+  precondition(direct.verify(added, fresh, nil) == .confirmed)
   var redrawn = fresh
   redrawn[0] = VisibleTab(node: AXUIElementCreateApplication(44), title: "One", selected: false)
-  precondition(direct.stillSelected(redrawn, added, nil))
-  precondition(!direct.stillSelected(redrawn, nil, nodes[1]))
-  precondition(direct.stillSelected(visible(["Changed", "Two", "README", "Two"], 3), added, nil))
-  precondition(!direct.stillSelected(visible(["One", "Two", "README", "Other"], 3), added, nil))
-  precondition(direct.stillSelected(fresh, nil, nodes[1]))
-  precondition(!direct.stillSelected(fresh, nil, nodes[2]))
-  precondition(!direct.stillSelected(visible(["One", "Two", "README", "Two"], 1), nil, nodes[1]))
-  precondition(!direct.stillSelected(screen(3, ["One", "Two", "README", "Two"]), added, nodes[1]))
-  let offline = CaptureSnapshot(
+  precondition(direct.verify(added, redrawn, nil) == .confirmed)
+  precondition(direct.verify(nil, redrawn, nodes[1]) == .lost)
+  precondition(direct.verify(added, visible(["Changed", "Two", "README", "Two"], 3), nil) == .confirmed)
+  precondition(
+    direct.verify(added, visible(["One", "Two", "README", "Other"], 3), nil) == .lost)
+  precondition(direct.verify(nil, fresh, nodes[1]) == .confirmed)
+  precondition(direct.verify(nil, fresh, nodes[2]) == .lost)
+  precondition(direct.verify(nil, visible(["One", "Two", "README", "Two"], 1), nodes[1]) == .lost)
+  precondition(direct.verify(added, screen(3, ["One", "Two", "README", "Two"]), nodes[1]) == .lost)
+  let offline = ChatIdentity.Pinned(
     window: nodes[0], anchor: nil, selected: nodes[3], input: nodes[1], nodes: nodes)
-  precondition(offline.stillSelected(fresh, nil, nodes[1]))
-  precondition(!offline.stillSelected(fresh, nil, nil))
+  precondition(offline.verify(nil, fresh, nodes[1]) == .confirmed)
+  // No anchor means the UI-only path: a missing composer is "undetermined"
+  // (retry), not a hard loss. This is the path production uses for offline pins.
+  precondition(offline.verify(nil, fresh, nil) == .undetermined)
   print("PASS: selected same-title chat, unavailable layout, changed selection and composer")
   precondition(duplicateAnchor.matches(added, fresh))
-  precondition(matchSession(added.last!, added, fresh, requested: false) == .ready)
+  precondition(ChatIdentity.resolve(added.last!, added, fresh, requested: false) == .ready)
   precondition(
-    matchSession(added.last!, added, visible(["One", "Two", "README", "Two"], 1), requested: true)
+    ChatIdentity.resolve(
+      added.last!, added, visible(["One", "Two", "README", "Two"], 1), requested: true)
       == .waiting)
-  precondition(matchSession(pin, added, fresh, requested: true) == .wrong)
+  precondition(ChatIdentity.resolve(pin, added, fresh, requested: true) == .wrong)
   precondition(anchor.addedChat(added, fresh)?.orcaSessionId == third.entityId)
   precondition(anchor.addedChat(added, visible(["One", "Two", "README", "Two"], 1)) == nil)
   precondition(anchor.addedChat(added, screen(3, ["One", "Two", "README", "Two"])) == nil)
