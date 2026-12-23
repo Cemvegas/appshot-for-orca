@@ -57,6 +57,17 @@ func verifySessions() {
   precondition(localized.pendingSelection(translated, aa, nodes[1]) != true)
   precondition(localized.pendingSelection(translated, layout(second, [second], "other"), nodes[1]) != true)
   print("PASS: localized current chat title requires stable composer and session")
+  // A fork of the active chat is displayed as "Fork: <title>" while the database
+  // stores the plain title; identity checks must still match the decorated tab.
+  let forked = visible(["One", "Fork: Two", "README"], 1)
+  precondition(matchSession(pin, bb, forked, requested: true) == .ready)
+  precondition(CaptureSnapshot.agrees(bb, forked))
+  let forkAnchor = CaptureAnchor(window: nodes[0], layout: bb, nodes: Array(nodes.prefix(3)))
+  precondition(forkAnchor.matches(bb, forked))
+  precondition(matchSession(pin, bb, visible(["One", "Forked Two", "README"], 1), requested: true)
+    == .waiting)
+  precondition(!CaptureSnapshot.agrees(bb, visible(["One", "Forked Two", "README"], 1)))
+  print("PASS: fork-decorated chat title stays verifiable, other prefixes do not")
   let old = visible(["One", "Two", "README"], 1)
   precondition(anchor.matches(bb, old))
   precondition(!anchor.matches(bb, screen(1)))  // same titles, replaced AX objects

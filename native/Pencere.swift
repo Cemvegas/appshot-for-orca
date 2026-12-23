@@ -303,6 +303,12 @@ enum SessionMatch: Equatable {
   case ready, waiting, wrong
   case select(Int)
 }
+// Orca decorates some tab titles in the UI while storing the plain title: a
+// fork of a chat is shown as "Fork: <title>". Identity checks compare titles
+// through this helper so decorated tabs stay verifiable.
+func titleMatches(_ stored: String, _ visible: String) -> Bool {
+  stored == visible || visible == "Fork: " + stored
+}
 func matchSession(
   _ target: ChatTarget, _ layout: ChatLayout, _ tabs: [VisibleTab], requested: Bool
 )
@@ -310,7 +316,7 @@ func matchSession(
 {
   guard let i = layout.index(target), let active = layout.active else { return .wrong }
   guard tabs.count == layout.tabs.count,
-    !layout.tabs[i].title.isEmpty, tabs[i].title == layout.tabs[i].title,
+    !layout.tabs[i].title.isEmpty, titleMatches(layout.tabs[i].title, tabs[i].title),
     CaptureAnchor.aligned(layout, tabs)
   else { return .waiting }
   if active.chat {
@@ -336,7 +342,8 @@ struct CaptureAnchor {
     // it is the active tab of its own group, so split views stay verifiable.
     return zip(l.tabs, tabs).allSatisfy { t, v in
       let activeId = l.group(id: t.groupId)?.activeTabId
-      return v.selected == (activeId != nil && t.id == activeId) && (!t.chat || t.title == v.title)
+      return v.selected == (activeId != nil && t.id == activeId)
+        && (!t.chat || titleMatches(t.title, v.title))
     }
   }
 
@@ -474,7 +481,7 @@ struct CaptureSnapshot {
     guard layout.tabs.count == tabs.count, let pin = layout.last, let i = layout.index(pin),
       tabs[i].selected
     else { return false }
-    return active.title.isEmpty || active.title == tabs[i].title
+    return active.title.isEmpty || titleMatches(active.title, tabs[i].title)
   }
 
   func stillSelected(_ tabs: [VisibleTab], _ layout: ChatLayout?, _ currentInput: AXUIElement?)
