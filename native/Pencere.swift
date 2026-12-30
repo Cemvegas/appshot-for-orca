@@ -975,12 +975,13 @@ struct CaptureNotice {
       message: "Couldn’t copy to the clipboard. Capture the window again.", display: display)
     return .operationFailed
   }
+  let stillCopied = unchanged(change)
   var uncertain = false
   let outcome: CaptureOutcome
   var message: String?
   if target == .copy {
-    outcome = .copied
-  } else if await attach(change, { uncertain = true }) {
+    outcome = stillCopied ? .copied : .clipboardChanged
+  } else if stillCopied, await attach(change, { uncertain = true }) {
     outcome = .attached
   } else if uncertain {
     outcome = .unconfirmed
@@ -1522,11 +1523,12 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   await routeDelivery(
     target, feedback: .shared, display: display,
     copy: {
-      board.clearContents()
+      // Keep our own generation. A later changeCount may already belong to another app.
+      let generation = board.clearContents()
       guard board.setData(data, forType: .png) else {
         throw Failure("Couldn’t copy the screenshot to the clipboard.")
       }
-      return board.changeCount
+      return generation
     }, unchanged: { board.changeCount == $0 },
     hasAccessibility: { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
   ) { change, unconfirmed in

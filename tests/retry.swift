@@ -340,6 +340,20 @@
   print("PASS: a failed save cannot retry or promote an unconfirmed delivery")
 }
 
+@MainActor func testClipboardReplacement() async {
+  for mode in [PasteMode.current, .copy] {
+    let desktop = FeedbackDesktop()
+    var attempts = 0
+    await routeDelivery(mode, feedback: desktop.presenter(), copy: { 7 }, unchanged: { $0 == 8 }) {
+      _, _ in attempts += 1; return true
+    }
+    precondition(attempts == 0 && desktop.results.map(\.outcome) == [.clipboardChanged],
+      "Replacement after writing the image must stop delivery")
+    precondition(desktop.visible?.message == "Clipboard changed. Capture the window again.")
+  }
+  print("PASS: a new generation after the write prevents delivery and manual paste advice")
+}
+
 @MainActor func testDeliveryWarnings() async {
   let box = AXUIElementCreateApplication(10)
   let window = AXUIElementCreateApplication(12)
@@ -578,6 +592,7 @@ Task { @MainActor in
   testCaptureFailures()
   await testDeniedAccessibility()
   testNotificationModes()
+  await testClipboardReplacement()
   await testDeliveryWarnings()
   try! await testLastCapture()
   await testSuccessFeedback()
