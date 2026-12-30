@@ -1056,7 +1056,7 @@ enum NotificationMode: String {
           // Wake immediately on release. Check periodically in case a helper
           // exits without posting. User selection may legitimately take minutes,
           // but a standalone helper must not outlive a stuck peer indefinitely.
-          let choosing = admission == .selecting && onDismiss == nil
+          let choosing = admission == .selecting
           guard choosing || waited < CaptureOutcome.permissionRequired.duration + 2
           else { dismiss(); return }
           let delay = 0.2

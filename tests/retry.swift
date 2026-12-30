@@ -239,17 +239,19 @@
   let late = FeedbackDesktop()
   let listener = late.presenter(peer: FeedbackPeer(directory: temp, window: 104))
   listener.report(.attached)
+  var terminated = false
+  listener.whenDismissed { terminated = true }
   for _ in 0..<100 where first.visible != nil { await pause(5) }
   precondition(first.visible == nil)
   for step in 1...120 { late.advance(to: Double(step) / 5) }
-  precondition(late.visible == nil, "A new helper panel cannot appear during window selection")
+  precondition(!terminated && late.visible == nil, "An active picker should delay another standalone helper")
   chooser.endPicker()
   for _ in 0..<100 where late.visible == nil { await pause(5) }
   precondition(late.visible?.outcome == .attached)
   late.advance(to: 24.999)
   precondition(late.visible?.outcome == .attached)
   late.advance(to: 25)
-  precondition(late.visible == nil)
+  precondition(terminated && late.visible == nil)
   print("PASS: the picker excludes retiring panels and a new helper waits until selection ends")
 
   precondition(chooser.beginPicker() != nil)
