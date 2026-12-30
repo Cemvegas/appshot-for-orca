@@ -203,7 +203,41 @@
   print("PASS: a failed overlay preserves the result without repeating delivery")
 }
 
+@MainActor func testLastCapture() async throws {
+  let fs = FileManager.default
+  let dir = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try fs.createDirectory(at: dir, withIntermediateDirectories: false)
+  defer { try? fs.removeItem(at: dir) }
+  var now = Date(timeIntervalSince1970: 1_760_000_000)
+  let feedback = Feedback(
+    record: { try $0.save(in: dir) }, show: { _ in }, hide: {}, now: { now },
+    after: { _, _ in })
+  feedback.report(.attached)
+  now.addTimeInterval(1.25)
+  feedback.report(.unconfirmed)
+  let files = try fs.contentsOfDirectory(atPath: dir.path)
+  precondition(files == ["last-capture.json"])
+  let data = try Data(contentsOf: dir.appendingPathComponent(files[0]))
+  let record = try JSONSerialization.jsonObject(with: data) as? NSDictionary
+  precondition(record == ["outcome": "unconfirmed", "timestamp": 1_760_000_001_250])
+  print("PASS: only the latest capture code and time are retained")
+
+  try fs.removeItem(at: dir)
+  var copies = 0, pastes = 0
+  let result = await routeDelivery(.current, feedback: feedback, copy: {
+    copies += 1
+    return 4
+  }, unchanged: { _ in true }) { _, unconfirmed in
+    pastes += 1
+    unconfirmed()
+    return false
+  }
+  precondition(copies == 1 && pastes == 1 && result == .unconfirmed)
+  print("PASS: a failed save cannot retry or promote an unconfirmed delivery")
+}
+
 Task { @MainActor in
+  try! await testLastCapture()
   await testSuccessFeedback()
   exit(await testRouting() == 0 ? 0 : 1)
 }

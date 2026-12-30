@@ -625,6 +625,14 @@ enum CaptureOutcome: String, CaseIterable {
 struct CaptureResult {
   let outcome: CaptureOutcome
   let timestamp: Date
+
+  func save(in directory: URL) throws {
+    // Keep this separate from the existing last-result diagnostic stage.
+    let data = try JSONSerialization.data(withJSONObject: [
+      "outcome": outcome.rawValue, "timestamp": Int64(timestamp.timeIntervalSince1970 * 1000)
+    ])
+    try data.write(to: directory.appendingPathComponent("last-capture.json"), options: .atomic)
+  }
 }
 
 struct CaptureNotice {
@@ -691,7 +699,7 @@ struct CaptureNotice {
 @MainActor final class Feedback {
   static let shared: Feedback = {
     let panel = FeedbackPanel()
-    return Feedback(show: panel.show, hide: { panel.orderOut(nil) })
+    return Feedback(record: { try $0.save(in: cache) }, show: panel.show, hide: { panel.orderOut(nil) })
   }()
 
   private let record: (CaptureResult) throws -> Void

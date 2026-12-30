@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
+import { watchFile, unwatchFile } from 'node:fs'
 import { mkdir, readFile, writeFile, rename, access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir, userInfo } from 'node:os'
@@ -28,6 +29,19 @@ function isDeadOwner(pid){
   if(!Number.isInteger(id) || id<=1 || id>2147483647) return false
   try { process.kill(id,0); return false }
   catch(err){ return err.code==='ESRCH' }
+}
+
+const outcomes=new Set(['attached','copied','deliveryFailed','unconfirmed','clipboardChanged',
+  'operationFailed','permissionRequired'])
+async function lastCapture(file){
+  if(!file) return null
+  try{
+    const value=JSON.parse(await readFile(file,'utf8'))
+    const {outcome,timestamp}=value
+    if(Object.keys(value).length===2 && outcomes.has(outcome) &&
+      Number.isSafeInteger(timestamp) && timestamp>0 && timestamp<=Date.now()) return {outcome,timestamp}
+  }catch{} // Missing, unreadable or invalid. Never infer a time from last-result.
+  return null
 }
 
 const off={running:false,screen:false,ax:false,post:false}
@@ -218,6 +232,7 @@ export default function activate(orca) {
     process.env.ORCA_PLUGIN_CHECK_PANELS !== undefined || /\/orca-plugin-env-[^/]+\/home\/?$/.test(homedir())
   const library = offline ? null : join(userInfo().homedir,'Library')
   const dir = library && join(library,'Caches','local.pencere')
+  const captureFile=dir && join(dir,'last-capture.json')
   async function save(){
     if (!dir) return
     const data=await orca.settings.get()
@@ -238,7 +253,18 @@ export default function activate(orca) {
     return binary(dir)
   }
   const shortcut=shortcutLifecycle({orca,dir,library,enqueue,prepare})
-  shutdown=shortcut.close
+  // Follow the path across atomic replacements, including a recreated cache.
+  // A stat once a second never wakes Swift or delays shortcut actions.
+  async function captureChanged(current,previous){
+    if(!current.nlink && !previous.nlink) return
+    const result=await lastCapture(captureFile)
+    if(!shortcut.closed) orca.panels.post?.('capture.changed',result)
+  }
+  if(captureFile) watchFile(captureFile,{persistent:false,interval:1000},captureChanged)
+  shutdown=()=>{
+    if(captureFile) unwatchFile(captureFile,captureChanged)
+    shortcut.close()
+  }
   function action(name){
     return enqueue(async()=>{
       if(!dir || shortcut.closed) return off
@@ -274,13 +300,15 @@ export default function activate(orca) {
   }
   for(const name of ['start','stop','pick','status','permissions','test']){
     orca.panels.handle(name,async()=>{
+      let result
       try{
-        return await action(name)
+        result=await action(name)
       }catch(err){
         orca.log(String(err))
         const state=name==='stop' ? await action('status').catch(()=>({})) : {running:null}
-        return {...state,error:String(err.message).slice(0,260)}
+        result={...state,error:String(err.message).slice(0,260)}
       }
+      return name==='status' ? {...result,lastCapture:await lastCapture(captureFile)} : result
     })
   }
 }

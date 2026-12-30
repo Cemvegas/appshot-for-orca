@@ -1,3 +1,4 @@
+import { setTimeout as wait } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
@@ -519,3 +520,39 @@ for(const persistent of [false,true]){
     assert.equal(listeners.at(-1).dead,true)
   })
 }
+
+test('status returns only a valid last capture, independently of notification settings and diagnostics',async t=>{
+  const {mount,session}=await harness(t)
+  const {panels}=mount({notifications:'off'})
+  const file=join(dirname(session),'last-capture.json')
+  await mkdir(dirname(session),{recursive:true})
+  writeFileSync(join(dirname(session),'last-result'),'attached')
+  assert.equal((await panels.status()).lastCapture,null)
+  const latest={outcome:'unconfirmed',timestamp:1760000001250}
+  writeFileSync(file,JSON.stringify(latest))
+  assert.deepEqual((await panels.status()).lastCapture,latest)
+  for(const invalid of ['attached','{',null,{outcome:'copied'},{...latest,outcome:'private message'},
+    {...latest,title:'private title'},{...latest,timestamp:'today'},{...latest,timestamp:-1},
+    {...latest,timestamp:1e30}]){
+    writeFileSync(file,JSON.stringify(invalid))
+    assert.equal((await panels.status()).lastCapture,null)
+  }
+  await unlink(file)
+  await mkdir(file)
+  assert.equal((await panels.status()).lastCapture,null)
+})
+
+test('an open panel gets the latest replacement while muted without launching a status process',async t=>{
+  const {mount,session,calls}=await harness(t)
+  const {panels,events}=mount({notifications:'errors'})
+  await panels.status()
+  const initialCalls=[...calls]
+  const file=join(dirname(session),'last-capture.json')
+  const latest={outcome:'copied',timestamp:1760000001250}
+  writeFileSync(file,JSON.stringify({outcome:'attached',timestamp:1760000000000}))
+  writeFileSync(file+'.tmp',JSON.stringify(latest))
+  await fs.rename(file+'.tmp',file)
+  for(let i=0;i<30 && events.at(-1)?.state?.outcome!=='copied';i++) await wait(100)
+  assert.deepEqual(events.at(-1),{name:'capture.changed',state:latest})
+  assert.deepEqual(calls,initialCalls)
+})
