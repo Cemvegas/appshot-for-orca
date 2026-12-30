@@ -41,7 +41,7 @@ You’ll need **macOS 14.2 or later**, **Orca 1.4.300 or later**, the Orca CLI a
 | macOS permission | What it enables |
 | --- | --- |
 | Screen & System Audio Recording | Capturing the frontmost window with the global shortcut. AppShot captures a still image and records no audio. |
-| Accessibility | Identifying the selected chat, focusing its message box and pasting the screenshot. You can also paste manually with <kbd>⌘</kbd> + <kbd>V</kbd>. |
+| Accessibility | Identifying the selected chat, focusing its message box and pasting the screenshot. |
 
 ## Capture a window
 
@@ -54,6 +54,12 @@ You’ll need **macOS 14.2 or later**, **Orca 1.4.300 or later**, the Orca CLI a
 You can close the sidebar. The shortcut stays active until you quit Orca or disable AppShot. When you reopen Orca, the shortcut starts again automatically.
 
 To keep the shortcut off across restarts, choose **Disable shortcut** in the sidebar, the command palette or the Mac menu bar. Choose **Enable shortcut** to turn it back on.
+
+### Capture feedback
+
+A green check means AppShot confirmed the attachment in your draft. A blue clipboard means **Clipboard only** succeeded. Warnings explain what to do next and disappear automatically. If delivery is uncertain, check the draft before pasting again.
+
+Under **Notifications**, choose **All** (default), **Errors only** or **Off**. **Last capture** in the sidebar shows the latest result and time even when notifications are off. Cancelling the picker or text preview and running **Test capture** leave that result unchanged.
 
 ## Chat destinations
 
@@ -72,7 +78,7 @@ Opening a new tab requires Orca’s default ⌘⌥T shortcut and a default agent
 - **Storage.** AppShot keeps no screenshot archive and makes no network requests. Orca can store pasted attachments on disk, even before you send a message.
 - **Window text.** **Preview window text** is off by default. When enabled for shortcut captures, it can include offscreen information. Review the text before choosing **Include text**. Approved text appears below the screenshot in the same PNG.
 - **Chat selection.** AppShot uses macOS Accessibility and reads tab layout data from Orca’s local `profile-state.db` in read-only mode. It uses tab and session identifiers to check the destination. If layout data is unavailable, **Selected chat** can use a stable window, selected tab and message box.
-- **Local files.** The compiled helper, cached settings, listener state and latest delivery result are under `~/Library/Caches/local.pencere/`. The `last-result` file holds one status code, with no screenshot, title or session ID. AppShot remembers your choice to disable the shortcut using an empty file at `~/Library/Application Support/local.pencere/shortcut-disabled`. The internal plugin ID remains `pencere` for compatibility.
+- **Local files.** The compiled helper, cached settings, listener state and latest delivery result are under `~/Library/Caches/local.pencere/`. The `last-capture.json` file holds only the latest outcome code and timestamp. The separate `last-result` file holds one diagnostic status code. AppShot remembers your choice to disable the shortcut using an empty file at `~/Library/Application Support/local.pencere/shortcut-disabled`. The internal plugin ID remains `pencere` for compatibility.
 
 ## Troubleshooting
 
@@ -80,7 +86,7 @@ Opening a new tab requires Orca’s default ⌘⌥T shortcut and a default agent
 | --- | --- |
 | The shortcut does nothing | Click **Refresh** in the sidebar. If the shortcut is **Off**, click **Enable shortcut**. Check permissions and try **Test capture**. |
 | The listener stopped unexpectedly | AppShot retries after 1, 3 and 10 seconds. If all three attempts fail, choose **Enable shortcut** to try again. |
-| The screenshot stays on the clipboard | Select the intended chat and press ⌘V. If you just switched workspaces, wait for the chat to load before the next capture. |
+| AppShot says it couldn’t attach the screenshot | If AppShot suggests ⌘V and the screenshot is still on the clipboard, paste in the intended chat. If the clipboard changed, capture the window again. |
 | AppShot can’t confirm the attachment | Check the draft for a thumbnail before pasting again. AppShot never retries the paste command automatically. |
 | Orca can’t open a new agent tab | Check the ⌘⌥T binding or use **Selected chat**. |
 
