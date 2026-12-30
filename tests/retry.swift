@@ -199,17 +199,16 @@
   print("PASS: filtered successes leave an existing warning visible across helpers")
   next.notifications = "all"
   replacement.report(.attached)
-  for _ in 0..<100 where !finished { await pause(5) }
+  for _ in 0..<100 where next.visible == nil { await pause(5) }
   precondition(finished && first.visible == nil)
-  next.advance(to: 0.1)
   replacement.endPicker()
   precondition(next.visible?.outcome == .attached)
   precondition(original.beginPicker()?.excludedWindowIDs.contains(102) == true)
   original.endPicker()
   first.advance(to: 6)
-  next.advance(to: 1.099)
+  next.advance(to: 0.999)
   precondition(next.visible?.outcome == .attached)
-  next.advance(to: 1.1)
+  next.advance(to: 1)
   precondition(next.visible == nil)
   print("PASS: a second picker excludes the first panel and replaces it before showing its own")
 
@@ -221,14 +220,13 @@
   // Keep the old helper busy for over a second before it processes replacement.
   for step in 1...50 { next.advance(to: 1.1 + Double(step) * 0.03) }
   generation += 1
-  for _ in 0..<100 where !finished { await pause(5) }
+  for _ in 0..<100 where next.visible == nil { await pause(5) }
   precondition(finished && first.visible == nil)
-  next.advance(to: 3)
   precondition(next.visible?.message == "Clipboard changed. Capture the window again.",
     "A delayed handoff should show the latest warning with current clipboard guidance")
-  next.advance(to: 6.999)
+  next.advance(to: 6.599)
   precondition(next.visible?.outcome == .deliveryFailed && next.results.last?.outcome == .deliveryFailed)
-  next.advance(to: 7)
+  next.advance(to: 6.6)
   precondition(next.visible == nil)
   print("PASS: a delayed owner gives its replacement full duration with rechecked paste advice")
 
@@ -243,14 +241,14 @@
   listener.report(.attached)
   for _ in 0..<100 where first.visible != nil { await pause(5) }
   precondition(first.visible == nil)
-  late.advance(to: 1)
+  for step in 1...120 { late.advance(to: Double(step) / 5) }
   precondition(late.visible == nil, "A new helper panel cannot appear during window selection")
   chooser.endPicker()
-  late.advance(to: 1.2)
+  for _ in 0..<100 where late.visible == nil { await pause(5) }
   precondition(late.visible?.outcome == .attached)
-  late.advance(to: 2.199)
+  late.advance(to: 24.999)
   precondition(late.visible?.outcome == .attached)
-  late.advance(to: 2.2)
+  late.advance(to: 25)
   precondition(late.visible == nil)
   print("PASS: the picker excludes retiring panels and a new helper waits until selection ends")
 }

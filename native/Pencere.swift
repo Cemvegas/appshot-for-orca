@@ -791,6 +791,7 @@ struct CaptureNotice {
   private var token: Int32 = -1
   private var feedbackLockFD: Int32 = -1
   var replaced: (() -> Void)?
+  var resume: (() -> Void)?
 
   init(directory: URL, window: Int) {
     self.window = window
@@ -799,8 +800,9 @@ struct CaptureNotice {
     notify_register_check(name + ".picker", &pickerToken)
     notify_register_check(name + ".visible", &visibleToken)
     notify_register_dispatch(name, &token, .main) { [weak self] _ in
-      guard let self, self.current != self.window else { return }
-      self.replaced?()
+      guard let self else { return }
+      if self.current == self.window { self.resume?() }
+      else { self.replaced?() }
     }
   }
   deinit {
@@ -849,10 +851,12 @@ struct CaptureNotice {
     notify_set_state(pickerToken, 0)
     if pickerLockFD >= 0 { close(pickerLockFD) }
     pickerLockFD = -1
+    notify_post(name)
   }
-  func acquire() -> Bool {
+  enum Admission { case ready, busy, selecting, unavailable }
+  func acquire() -> Admission {
     feedbackLockFD = lock("feedback.lock")
-    guard feedbackLockFD >= 0 else { return false }
+    guard feedbackLockFD >= 0 else { return errno == EWOULDBLOCK ? .busy : .unavailable }
     // Publish before checking for selection. Either the picker snapshots this
     // window, or we wait until selection ends. The picker excludes its own panel.
     notify_set_state(visibleToken, UInt64(window))
@@ -860,17 +864,22 @@ struct CaptureNotice {
       // Only probe a registered picker, so presentation never prevents a new
       // picker from starting. An exited helper no longer holds its file lock.
       let check = lock("picker.lock")
-      guard check >= 0 else { release(); return false }
+      guard check >= 0 else {
+        let selecting = errno == EWOULDBLOCK
+        release(wake: false)
+        return selecting ? .selecting : .unavailable
+      }
       notify_set_state(pickerToken, 0)
       close(check)
     }
-    return true
+    return .ready
   }
-  func release() {
+  func release(wake: Bool = true) {
     guard feedbackLockFD >= 0 else { return }
     notify_set_state(visibleToken, 0)
     close(feedbackLockFD)
     feedbackLockFD = -1
+    if wake { notify_post(name) }
   }
 }
 
@@ -944,6 +953,7 @@ struct CaptureNotice {
   private func dismiss() {
     guard active != nil else { return }
     active = nil
+    peer?.resume = nil
     hide()
     peer?.release()
     let completion = onDismiss
@@ -986,12 +996,27 @@ struct CaptureNotice {
       guard active == id else { return }
       if let peer {
         guard peer.current == peer.window else { dismiss(); return }
-        if !peer.acquire() {
-          // Another helper may be in a synchronous AX call. Allow a full
-          // permission notice plus grace, but never strand a standalone picker.
-          guard waited < CaptureOutcome.permissionRequired.duration + 2 else { dismiss(); return }
-          let delay = waited < 0.5 ? 0.02 : 0.1
-          after(delay) { showWhenReady(waited: waited + delay) }
+        let admission = peer.acquire()
+        switch admission {
+        case .ready: break
+        case .unavailable: dismiss(); return
+        case .busy, .selecting:
+          // Wake immediately on release. Check periodically in case a helper
+          // exits without posting. User selection may legitimately take minutes,
+          // but a standalone helper must not outlive a stuck peer indefinitely.
+          let choosing = admission == .selecting && onDismiss == nil
+          guard choosing || waited < CaptureOutcome.permissionRequired.duration + 2
+          else { dismiss(); return }
+          let delay = 0.2
+          var resumed = false
+          func resume() {
+            guard !resumed, active == id else { return }
+            resumed = true
+            peer.resume = nil
+            showWhenReady(waited: choosing ? waited : waited + delay)
+          }
+          peer.resume = resume
+          after(delay, resume)
           return
         }
       }
