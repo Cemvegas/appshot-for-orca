@@ -93,7 +93,7 @@
           attempts += 1
           return ProcessInfo.processInfo.systemUptime - start < 1.25 ? nil : readRealBox()
         }
-      })
+      }) == .attached
     print("Verified attachment:", posted, "lookups:", attempts)
     await pause(1700)
     if board.changeCount != change, board.data(forType: .png) == data {

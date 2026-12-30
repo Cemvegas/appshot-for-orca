@@ -1098,11 +1098,13 @@ enum NotificationMode: String {
   }
 }
 
+enum AttachmentResult { case attached, unconfirmed, failed }
+
 @discardableResult @MainActor func routeDelivery(
   _ target: PasteMode, feedback: Feedback, display: CGDirectDisplayID? = nil,
   copy: () throws -> Int, unchanged: @escaping (Int) -> Bool,
   hasAccessibility: () -> Bool = { true },
-  attach: (Int, @escaping () -> Void) async -> Bool
+  attach: (Int) async -> AttachmentResult
 ) async -> CaptureOutcome {
   let change: Int
   do { change = try copy() } catch {
@@ -1111,21 +1113,22 @@ enum NotificationMode: String {
     return .operationFailed
   }
   let stillCopied = unchanged(change)
-  var uncertain = false
   let outcome: CaptureOutcome
   var advice: PasteAdvice?
   if target == .copy {
     outcome = stillCopied ? .copied : .clipboardChanged
-  } else if stillCopied, await attach(change, { uncertain = true }) {
-    outcome = .attached
-  } else if uncertain {
-    outcome = .unconfirmed
   } else {
-    let needsAccessibility = !hasAccessibility()
-    let available = stillCopied && unchanged(change)
-    outcome = needsAccessibility ? .permissionRequired : (available ? .deliveryFailed : .clipboardChanged)
-    if needsAccessibility || available {
-      advice = PasteAdvice(unchanged: { available && unchanged(change) }, needsAccessibility: needsAccessibility)
+    let attachment = stillCopied ? await attach(change) : .failed
+    switch attachment {
+    case .attached: outcome = .attached
+    case .unconfirmed: outcome = .unconfirmed
+    case .failed:
+      let needsAccessibility = !hasAccessibility()
+      let available = stillCopied && unchanged(change)
+      outcome = needsAccessibility ? .permissionRequired : (available ? .deliveryFailed : .clipboardChanged)
+      if needsAccessibility || available {
+        advice = PasteAdvice(unchanged: { available && unchanged(change) }, needsAccessibility: needsAccessibility)
+      }
     }
   }
   feedback.report(outcome, display: display, advice: advice)
@@ -1191,7 +1194,6 @@ struct PasteUI {
   let newSession: () -> Bool
   let images: (AXUIElement) -> Int?
   var stage: (DeliveryStage) -> Void = { _ in }
-  var unconfirmed: () -> Void = {}
   var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
   var sleep: (UInt64) async -> Void = pause
 }
@@ -1199,11 +1201,11 @@ struct PasteUI {
 @MainActor func paste(
   _ target: PasteMode, _ change: Int, _ pinned: ChatIdentity.Pinned?,
   configure: (inout PasteUI) -> Void = { _ in },
-  stage: @escaping (DeliveryStage) -> Void = { _ in }, unconfirmed: @escaping () -> Void = {}
-) async -> Bool {
+  stage: @escaping (DeliveryStage) -> Void = { _ in }
+) async -> AttachmentResult {
   guard target != .copy, let app = orca, let snapshot = pinned, AXIsProcessTrusted(),
     CGPreflightPostEventAccess()
-  else { return false }
+  else { return .failed }
   let root = appRoot(app)
   func valid() -> Bool {
     app.isActive && NSPasteboard.general.changeCount == change
@@ -1213,15 +1215,15 @@ struct PasteUI {
   app.activate(options: [])
   for _ in 0..<24 {
     if app.isActive, let window = element(root, "AXFocusedWindow") {
-      guard window == snapshot.window else { return false }
+      guard window == snapshot.window else { return .failed }
       break
     }
     await pause(50)
   }
-  guard valid() else { return false }
+  guard valid() else { return .failed }
   let anchor = snapshot.anchor
   let direct = target == .current && (anchor == nil || anchor?.layout.active?.chat == true)
-  guard direct || anchor != nil else { return false }
+  guard direct || anchor != nil else { return .failed }
   if lastMode != target || lastDestination != snapshot.last
     || Date().timeIntervalSince(lastShot ?? .distantPast) >= 60
   {
@@ -1231,7 +1233,7 @@ struct PasteUI {
   let open = wantsNew(target, lastChat, lastShot, Date())
   if !open && !direct {
     stage(.restore)
-    guard let anchor, await restoreSession(anchor, root, valid) else { return false }
+    guard let anchor, await restoreSession(anchor, root, valid) else { return .failed }
   }
   var destination = anchor
   var ui = PasteUI(
@@ -1286,20 +1288,21 @@ struct PasteUI {
       guard anchor.addedChat(l, tabs) != nil, valid() else { return false }
       destination = ChatIdentity.Anchor(window: anchor.window, layout: l, nodes: tabs.map { $0.node })
       return true
-    }, images: imageCount, stage: stage, unconfirmed: unconfirmed)
+    }, images: imageCount, stage: stage)
   configure(&ui)
-  guard await routePaste(target, ui, opening: open, window: snapshot.window) else { return false }
+  let result = await routePaste(target, ui, opening: open, window: snapshot.window)
+  guard result == .attached else { return result }
   lastMode = target
   lastDestination = destination?.layout.last
-  return true
+  return .attached
 }
 
 var lastMode: PasteMode?
 var lastDestination: ChatTarget?
 @MainActor func routePaste(
   _ target: PasteMode, _ ui: PasteUI, opening: Bool? = nil, window: AXUIElement? = nil
-) async -> Bool {
-  guard target != .copy else { return false }
+) async -> AttachmentResult {
+  guard target != .copy else { return .failed }
   let needsNew = opening ?? wantsNew(target, lastChat, lastShot, Date())
   func safe(_ win: AXUIElement) -> Bool {
     !Task.isCancelled && ui.active() && ui.window() == win && ui.unchanged() && ui.released()
@@ -1319,7 +1322,7 @@ var lastDestination: ChatTarget?
   while ui.now() < deadline {
     guard !Task.isCancelled, ui.active(), ui.unchanged() else {
       ui.stage(.window)
-      return false
+      return .failed
     }
     guard let win = ui.window() else {
       ui.stage(.window)
@@ -1328,7 +1331,7 @@ var lastDestination: ChatTarget?
     }
     if let pinnedWindow, win != pinnedWindow {
       ui.stage(.window)
-      return false
+      return .failed
     }
     pinnedWindow = win
     guard ui.released() else {
@@ -1355,7 +1358,7 @@ var lastDestination: ChatTarget?
         continue
       }
       if needsNew {
-        guard ui.now() < deadline, safe(win), ui.openTab() else { return false }
+        guard ui.now() < deadline, safe(win), ui.openTab() else { return .failed }
         openingTab = true
         await wait(100)
         continue
@@ -1365,15 +1368,15 @@ var lastDestination: ChatTarget?
     if let field = destination {
       ui.stage(.focus)
       if let current = ui.focusedField() {
-        guard current == field else { return false }
+        guard current == field else { return .failed }
         if ui.released() {
           ui.stage(.draft)
-          guard !needsNew || ui.isEmpty(field) else { return false }
+          guard !needsNew || ui.isEmpty(field) else { return .failed }
           guard let before = ui.images(field) else {
             await wait(80)
             continue
           }
-          guard !needsNew || before == 0 else { return false }
+          guard !needsNew || before == 0 else { return .failed }
           guard let matches = ui.sessionValid() else {
             ui.stage(.metadata)
             await wait(80)
@@ -1381,24 +1384,23 @@ var lastDestination: ChatTarget?
           }
           guard matches else {
             ui.stage(.selection)
-            return false
+            return .failed
           }
           guard ui.focusedField() == field else {
             ui.stage(.focus)
-            return false
+            return .failed
           }
           guard ui.now() < deadline, safe(win) else {
             ui.stage(.window)
-            return false
+            return .failed
           }
           ui.stage(.paste)
-          guard ui.sendPaste() else { return false }
+          guard ui.sendPaste() else { return .failed }
           // Never retry the paste itself. A posted event is not an acknowledgement.
           let until = ui.now() + 2
           while true {
             guard ui.active(), ui.window() == win, ui.unchanged(), ui.focusedField() == field else {
-              ui.unconfirmed()
-              return false
+              return .unconfirmed
             }
             if let after = ui.images(field), after == before + 1, ui.sessionValid() == true,
               ui.active(),
@@ -1407,15 +1409,14 @@ var lastDestination: ChatTarget?
               break
             }
             guard !Task.isCancelled, ui.now() < until else {
-              ui.unconfirmed()
-              return false
+              return .unconfirmed
             }
             await ui.sleep(80)
           }
           lastField = field
           lastShot = Date()
           lastChat = lastShot
-          return true
+          return .attached
         }
       } else if !requestedFocus {
         guard let matches = ui.sessionValid() else {
@@ -1425,11 +1426,11 @@ var lastDestination: ChatTarget?
         }
         guard matches else {
           ui.stage(.selection)
-          return false
+          return .failed
         }
         guard ui.now() < deadline, safe(win) else {
           ui.stage(.window)
-          return false
+          return .failed
         }
         ui.requestFocus(field)
         requestedFocus = true
@@ -1437,7 +1438,7 @@ var lastDestination: ChatTarget?
     }
     await wait(80)
   }
-  return false
+  return .failed
 }
 struct Failure: LocalizedError {
   let message: String
@@ -1666,16 +1667,16 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
       return generation
     }, unchanged: { board.changeCount == $0 },
     hasAccessibility: { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
-  ) { change, unconfirmed in
-    let attached = await paste(
-      target, change, pinned, stage: { reason = $0 },
-      unconfirmed: {
-        reason = .unconfirmed
-        unconfirmed()
-      })
-    (attached ? DeliveryStage.attached : reason).record()
-    if !attached && reason != .unconfirmed { captureFailure(reason, pinned) }
-    return attached
+  ) { change in
+    let result = await paste(target, change, pinned, stage: { reason = $0 })
+    switch result {
+    case .attached: DeliveryStage.attached.record()
+    case .unconfirmed: DeliveryStage.unconfirmed.record()
+    case .failed:
+      reason.record()
+      captureFailure(reason, pinned)
+    }
+    return result
   }
 }
 struct Trigger {

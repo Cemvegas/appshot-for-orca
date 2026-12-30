@@ -68,7 +68,7 @@
       ? "auto"
       : ["new-tab", "no-new-field", "new-existing", "new-reused"].contains(name)
         ? "new" : name == "copy-only" ? "copy" : "current"
-    let ok = await routePaste(PasteMode(rawValue: target)!, ui)
+    let attachment = await routePaste(PasteMode(rawValue: target)!, ui)
     let expected = [
       "ready", "late-count", "late-metadata", "late-box", "late-focus", "late-window", "held-keys",
       "new-tab", "auto-expired",
@@ -76,7 +76,7 @@
     ]
     .contains(name)
     let passed =
-      ok == expected
+      attachment == (expected ? .attached : (name == "unconfirmed" ? .unconfirmed : .failed))
       && pastes == (expected || ["failed-paste", "unconfirmed"].contains(name) ? 1 : 0)
       && focuses <= 1
       && tabs
@@ -129,13 +129,13 @@
   desktop.screens = [primary, left, above]
   let source = feedback.sourceDisplay(for: CGRect(x: 20, y: -350, width: 400, height: 400))
   await routeDelivery(.current, feedback: feedback, display: source,
-    copy: { 1 }, unchanged: { _ in true }) { _, _ in true }
+    copy: { 1 }, unchanged: { _ in true }) { _ in .attached }
   precondition(desktop.visible?.placement(for: CGSize(width: 68, height: 60)) ==
     CGRect(x: 416, y: 960, width: 68, height: 60))
   print("PASS: attachment feedback stays above the source display's Dock after delivery")
 
   await routeDelivery(.copy, feedback: feedback, display: source,
-    copy: { throw Failure("Unavailable") }, unchanged: { _ in false }) { _, _ in
+    copy: { throw Failure("Unavailable") }, unchanged: { _ in false }) { _ in
     preconditionFailure("No copy to attach")
   }
   precondition(desktop.visible?.outcome == .operationFailed && desktop.visible?.visibleFrame == above.visible)
@@ -285,10 +285,7 @@
       desktop.advance(to: desktop.now + Double(ms) / 1000)
     })
   await routeDelivery(.current, feedback: feedback, copy: { 1 }, unchanged: { _ in true }) {
-    _, unconfirmed in
-    var draft = ui
-    draft.unconfirmed = unconfirmed
-    return await routePaste(.current, draft)
+    _ in await routePaste(.current, ui)
   }
   precondition(pastes == 1 && desktop.results.count == 1)
   precondition(desktop.results[0].outcome == .attached)
@@ -306,7 +303,7 @@
   await routeDelivery(.copy, feedback: clipboard.presenter(), copy: {
     copies += 1
     return 2
-  }, unchanged: { _ in true }) { _, _ in
+  }, unchanged: { _ in true }) { _ in
     preconditionFailure("Clipboard only must never attempt delivery to Orca")
   }
   precondition(copies == 1 && clipboard.results.map(\.outcome) == [.copied])
@@ -320,7 +317,7 @@
   let noCopy = FeedbackDesktop()
   await routeDelivery(.copy, feedback: noCopy.presenter(),
     copy: { throw Failure("Clipboard unavailable") }, unchanged: { _ in true }
-  ) { _, _ in preconditionFailure("No image to paste") }
+  ) { _ in preconditionFailure("No image to paste") }
   precondition(noCopy.results.map(\.outcome) == [.operationFailed], "report the clipboard failure")
   noCopy.advance(to: 3.999)
   precondition(noCopy.visible?.message == "Couldn’t copy to the clipboard. Capture the window again.")
@@ -331,9 +328,7 @@
     let failed = FeedbackDesktop()
     await routeDelivery(.current, feedback: failed.presenter(), copy: { 3 },
       unchanged: { _ in outcome != .clipboardChanged }
-    ) { _, unconfirmed in
-      if outcome == .unconfirmed { unconfirmed() }
-      return false
+    ) { _ in outcome == .unconfirmed ? .unconfirmed : .failed
     }
     precondition(failed.results.map(\.outcome) == [outcome])
     precondition(failed.visible?.outcome != .attached && failed.visible?.outcome != .copied)
@@ -354,9 +349,9 @@
   let outcome = await routeDelivery(.current, feedback: unavailable, copy: {
     copies += 1
     return 4
-  }, unchanged: { _ in true }) { _, _ in
+  }, unchanged: { _ in true }) { _ in
     pastes += 1
-    return true
+    return .attached
   }
   precondition(copies == 1 && pastes == 1 && outcome == .attached && retained?.outcome == outcome)
   print("PASS: a failed overlay preserves the result without repeating delivery")
@@ -386,10 +381,9 @@
   let result = await routeDelivery(.current, feedback: feedback, copy: {
     copies += 1
     return 4
-  }, unchanged: { _ in true }) { _, unconfirmed in
+  }, unchanged: { _ in true }) { _ in
     pastes += 1
-    unconfirmed()
-    return false
+    return .unconfirmed
   }
   precondition(copies == 1 && pastes == 1 && result == .unconfirmed)
   print("PASS: a failed save cannot retry or promote an unconfirmed delivery")
@@ -400,7 +394,7 @@
     let desktop = FeedbackDesktop()
     var attempts = 0
     await routeDelivery(mode, feedback: desktop.presenter(), copy: { 7 }, unchanged: { $0 == 8 }) {
-      _, _ in attempts += 1; return true
+      _ in attempts += 1; return .attached
     }
     precondition(attempts == 0 && desktop.results.map(\.outcome) == [.clipboardChanged],
       "Replacement after writing the image must stop delivery")
@@ -418,12 +412,12 @@
     var attempts = 0
     await routeDelivery(.current, feedback: feedback, copy: { generation },
       unchanged: { $0 == generation }, hasAccessibility: { authorized }
-    ) { _, _ in attempts += 1; return false }
+    ) { _ in attempts += 1; return .failed }
     precondition(desktop.visible?.message?.contains("⌘V") == true)
     desktop.advance(to: 1)
     await routeDelivery(.copy, feedback: feedback, copy: { generation += 1; return generation },
       unchanged: { $0 == generation }
-    ) { _, _ in preconditionFailure("Unexpected paste") }
+    ) { _ in preconditionFailure("Unexpected paste") }
     desktop.advance(to: 1.2)
     let updated = desktop.visible?.message ?? ""
     precondition(!updated.contains("⌘V") && updated.contains("Clipboard changed"), "Stale paste advice")
@@ -456,13 +450,13 @@
     }
     await routeDelivery(.current, feedback: desktop.presenter(), copy: { 7 },
       unchanged: unchanged, hasAccessibility: { name != "changed-after-paste" }
-    ) { change, unconfirmed in
+    ) { change in
       let ui = PasteUI(
         active: { true }, unchanged: { unchanged(change) }, released: { true }, window: { window },
         find: { box }, focusedField: { box }, requestFocus: { _ in }, isEmpty: { _ in true },
         openTab: { false }, sendPaste: { pastes += 1; return name != "failed-paste" },
         sessionValid: { name != "chat-changed" }, newSession: { false }, images: { _ in 0 },
-        unconfirmed: unconfirmed, now: { desktop.now },
+        now: { desktop.now },
         sleep: { desktop.advance(to: desktop.now + Double($0) / 1000) })
       return await routePaste(.current, ui)
     }
@@ -517,7 +511,7 @@
     let desktop = FeedbackDesktop()
     await routeDelivery(.current, feedback: desktop.presenter(),
       copy: { 72 }, unchanged: { sameImage && $0 == 72 }, hasAccessibility: { false }
-    ) { _, _ in false }
+    ) { _ in .failed }
     precondition(desktop.results.map(\.outcome) == [.permissionRequired])
     desktop.advance(to: 5.999)
     let message = desktop.visible?.message ?? ""
@@ -596,9 +590,9 @@
           if outcome == .operationFailed { throw Failure("Copy failed") }
           return 1
         }, unchanged: { _ in outcome != .clipboardChanged },
-        hasAccessibility: { outcome != .permissionRequired }) { _, unconfirmed in
-          if outcome == .unconfirmed { unconfirmed() }
-          return outcome == .attached
+        hasAccessibility: { outcome != .permissionRequired }) { _ in
+          if outcome == .unconfirmed { return .unconfirmed }
+          return outcome == .attached ? .attached : .failed
         }
       }
       precondition(desktop.results.map(\.outcome) == [outcome])
@@ -651,7 +645,7 @@
     await picker.complete()
     precondition(!exited && retry.beginPicker() == nil, "Late cancellation interrupted delivery")
     await routeDelivery(.copy, feedback: feedback, copy: { 1 }, unchanged: { _ in true }) {
-      _, _ in preconditionFailure("Unexpected paste")
+      _ in preconditionFailure("Unexpected paste")
     }
   }
   var cancelled = false
