@@ -830,8 +830,7 @@ struct CaptureNotice {
     return true
   }
   func request() {
-    guard window > 0 else { return }
-    notify_set_state(token, UInt64(window))
+    notify_set_state(token, UInt64(max(0, window)))
     notify_post(name)
   }
   private func lock(_ file: String) -> Int32 {
@@ -839,7 +838,7 @@ struct CaptureNotice {
   }
   var excludedWindows: [Int] {
     // A replacement can already own the request while the previous panel is visible.
-    Array(Set([window, current, windowID(visibleToken)].compactMap { $0 }))
+    Array(Set([window, current, windowID(visibleToken)].compactMap { $0 }.filter { $0 > 0 }))
   }
 
   static func configuration(excluding windows: [Int]) -> SCContentSharingPickerConfiguration {
@@ -854,7 +853,8 @@ struct CaptureNotice {
     pickerLockFD = lock("picker.lock")
     // A cache error must not disable capture. Only defer to an actual competing picker.
     guard pickerLockFD >= 0 || errno != EWOULDBLOCK else { return nil }
-    notify_set_state(pickerToken, UInt64(window))
+    // Selection remains valid even when AppKit could not allocate a panel ID.
+    notify_set_state(pickerToken, 1)
     return Self.configuration(excluding: excludedWindows)
   }
   func endPicker() {

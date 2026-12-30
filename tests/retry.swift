@@ -185,6 +185,10 @@
 }
 
 @MainActor func testPeerFeedback(in temp: URL) async {
+  let unavailable = FeedbackDesktop().presenter(peer: FeedbackPeer(directory: temp, window: 0))
+  precondition(unavailable.beginPicker()?.excludedWindowIDs.isEmpty == true,
+    "A missing feedback panel must not make an invalid window ID a picker exclusion")
+  unavailable.endPicker()
   let first = FeedbackDesktop(), next = FeedbackDesktop()
   let original = first.presenter(peer: FeedbackPeer(directory: temp, window: 101))
   let replacement = next.presenter(peer: FeedbackPeer(directory: temp, window: 102))
