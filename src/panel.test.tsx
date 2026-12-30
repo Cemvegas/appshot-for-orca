@@ -57,3 +57,65 @@ test('an unconfirmed listener can still be disabled after a status timeout',asyn
  assert.deepEqual(view.errors,[])
  await view.unmount()
 })
+
+test('Last capture is empty without a timestamp, refreshes and reopens while notifications are off',async()=>{
+ let lastCapture:{outcome:string,timestamp?:number} | null=null
+ const host=mockHost({settings:{notifications:'off'},requests:{
+   status:()=>({running:true,lastCapture})
+ }})
+ const view=await mount(panel,{host})
+ assert.ok(view.find({text:'Last capture'}))
+ assert.ok(view.find({text:'No capture recorded'}))
+ lastCapture={outcome:'attached'}
+ await view.press({text:'Refresh'})
+ assert.ok(view.find({text:'No capture recorded'}))
+ lastCapture={outcome:'attached',timestamp:1760000001250}
+ await view.press({text:'Refresh'})
+ assert.ok(view.find({text:/Screenshot attached · .*2025.*\d+:\d\d/}))
+ await view.unmount()
+ const reopened=await mount(panel,{host})
+ assert.ok(reopened.find({text:/Screenshot attached · .*2025.*\d+:\d\d/}))
+ assert.deepEqual(reopened.errors,[])
+ await reopened.unmount()
+})
+
+test('an open panel shows each new result and keeps it across shortcut and sample actions',async()=>{
+ const host=mockHost({settings:{notifications:'errors'},requests:{
+   status:{running:true,screen:true},test:{running:true,note:'Sample succeeded'}
+ }})
+ const view=await mount(panel,{host})
+ let timestamp=1760000000000
+ for(const [outcome,label] of [
+   ['copied','Screenshot copied'],
+   ['deliveryFailed','Couldn’t attach screenshot'],
+   ['unconfirmed','Check the draft before pasting again'],
+   ['clipboardChanged','Clipboard changed'],
+   ['operationFailed','Capture failed'],
+   ['permissionRequired','Permission required']
+ ]){
+   await view.post('capture.changed',{outcome,timestamp:++timestamp})
+   assert.ok(view.find({text:new RegExp(label+'.* · ')}))
+ }
+ await view.post('shortcut.changed',{running:false})
+ await view.press({text:'Test capture'})
+ assert.ok(view.find({text:/Permission required · /}))
+ assert.ok(!view.find({text:/Screenshot copied/}))
+ assert.deepEqual(view.errors,[])
+ await view.unmount()
+})
+
+test('a slow refresh cannot erase a newer live capture',async()=>{
+ let duringRefresh:(()=>void)|undefined
+ const host=mockHost({requests:{status:()=>{
+   duringRefresh?.()
+   return {running:true,lastCapture:null}
+ }}})
+ const view=await mount(panel,{host})
+ let update:Promise<void>|undefined
+ duringRefresh=()=>{update=view.post('capture.changed',{outcome:'attached',timestamp:1760000001250})}
+ await view.press({text:'Refresh'})
+ await update
+ assert.ok(view.find({text:/Screenshot attached · /}))
+ assert.deepEqual(view.errors,[])
+ await view.unmount()
+})

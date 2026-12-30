@@ -1,6 +1,24 @@
 import { atom, Badge, Button, Heading, plugin, read, Row, set, Stack, Text, settings, Separator, Switch, Select, type PanelContext } from 'orca'
 
-type Info={targetID?:string,running?:boolean|null,screen?:boolean,ax?:boolean,post?:boolean,error?:string,note?:string}
+const captureLabels={
+  attached:'Screenshot attached',
+  copied:'Screenshot copied',
+  deliveryFailed:'Couldn’t attach screenshot',
+  unconfirmed:'Attachment unconfirmed. Check the draft before pasting again',
+  clipboardChanged:'Clipboard changed. Capture again',
+  operationFailed:'Capture failed',
+  permissionRequired:'Permission required'
+}
+type Capture={outcome:keyof typeof captureLabels,timestamp:number}
+const lastCapture=atom<Capture|null>(null)
+function describeCapture(result:Capture|null){
+  if(!result || !Object.hasOwn(captureLabels,result.outcome) ||
+    !Number.isSafeInteger(result.timestamp) || result.timestamp<=0 || result.timestamp>Date.now()) return 'No capture recorded'
+  const time=new Date(result.timestamp).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
+  return captureLabels[result.outcome]+' · '+time
+}
+
+type Info={lastCapture?:Capture|null,targetID?:string,running?:boolean|null,screen?:boolean,ax?:boolean,post?:boolean,error?:string,note?:string}
 const state=atom<Info>({})
 const pending=atom('')
 const prefs=atom<Record<string,unknown>>({})
@@ -9,7 +27,10 @@ async function act(action:string){
   if(read(pending))return
   set(pending,action)
   try{
+    const before=read(lastCapture)
     const info=await plugin.request(action,undefined,{timeoutMs:120000}) as Info
+    // A capture may finish while the native status probe is in flight.
+    if(action==='status' && before===read(lastCapture))set(lastCapture,info.lastCapture??null)
     set(state,action==='stop' && info.error ? {...read(state),...info} : info)
     return info
   }catch(e){
@@ -24,6 +45,7 @@ async function boot(){
 }
 export function setup(ctx:PanelContext){
   ctx.subscriptions.push(settings.onDidChange(()=>void refresh()))
+  ctx.subscriptions.push(plugin.on('capture.changed',payload=>set(lastCapture,payload as Capture|null)))
   ctx.subscriptions.push(plugin.on('shortcut.changed',payload=>set(state,{...read(state),note:undefined,error:undefined,...(payload as Info)})))
   void boot()
 }
@@ -38,6 +60,11 @@ export default function Panel(){
     {shortcut!=='On'?<Button disabled={busy} onPress={()=>act('start')}>Enable shortcut</Button>:null}
     {shortcut!=='Off'?<Button disabled={busy} onPress={()=>act('stop')}>Disable shortcut</Button>:null}
     <Button variant="ghost" disabled={busy} onPress={()=>act('pick')}>Choose window · ⌘⌥⇧P</Button>
+    <Separator/>
+    <Stack gap="xs">
+      <Heading>Last capture</Heading>
+      <Text>{describeCapture(read(lastCapture))}</Text>
+    </Stack>
     <Separator/>
     <Select label="Chat destination" value={String(opt.target??'current')} options={[
       {value:'current',label:'Selected chat'},{value:'auto',label:'Automatic · 60 sec'},
