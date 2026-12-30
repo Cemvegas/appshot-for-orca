@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 // Keep the operating system calls at the boundary. A test can supply a delayed
 // accessibility tree without taking focus or sending any keystrokes.
+import notify
 import SQLite3
 import ScreenCaptureKit
 import VideoToolbox
@@ -654,14 +655,15 @@ struct FeedbackScreen {
 
 struct CaptureNotice {
   let outcome: CaptureOutcome
+  let message: String?
   let visibleFrame: CGRect?
+
   func placement(for size: CGSize) -> CGRect? {
     guard let frame = visibleFrame, size.width <= frame.width, size.height <= frame.height
     else { return nil }
     return CGRect(x: round(frame.midX - size.width / 2),
       y: min(frame.minY + 20, frame.maxY - size.height), width: size.width, height: size.height)
   }
-  let message: String?
 
   init(outcome: CaptureOutcome, message: String? = nil, visibleFrame: CGRect? = nil) {
     self.visibleFrame = visibleFrame
@@ -691,7 +693,8 @@ struct CaptureNotice {
 
   init() {
     super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-      backing: .buffered, defer: true)
+      backing: .buffered, defer: false)
+    sharingType = .none
     isOpaque = false
     backgroundColor = .clear
     hasShadow = true
@@ -742,15 +745,76 @@ struct CaptureNotice {
   }
 }
 
+// Each standalone picker is a separate process. Publish only its panel's
+// window number, and hold an exclusive lock until the old panel is offscreen.
+@MainActor final class FeedbackPeer {
+  let window: Int
+  private let name: String
+  private let directory: URL
+  private var picker: Int32 = -1
+  private var token: Int32 = -1
+  private var fd: Int32 = -1
+  var replaced: (() -> Void)?
+
+  init(directory: URL, window: Int) {
+    self.window = window
+    name = "local.pencere.feedback.\(getuid()).\(directory.lastPathComponent)"
+    self.directory = directory
+    notify_register_dispatch(name, &token, .main) { [weak self] _ in
+      guard let self, self.current != self.window else { return }
+      self.replaced?()
+    }
+  }
+  deinit {
+    notify_cancel(token)
+    if fd >= 0 { close(fd) }
+    if picker >= 0 { close(picker) }
+  }
+
+  var current: Int? {
+    var id: UInt64 = 0
+    guard notify_get_state(token, &id) == NOTIFY_STATUS_OK, id > 0 else { return nil }
+    return Int(exactly: id)
+  }
+  func request() {
+    guard window > 0 else { return }
+    notify_set_state(token, UInt64(window))
+    notify_post(name)
+  }
+  private func lock(_ file: String) -> Int32 {
+    open(directory.appendingPathComponent(file).path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
+  }
+  func beginPicker() -> Bool {
+    guard picker < 0 else { return false }
+    picker = lock("picker.lock")
+    // A cache error must not disable capture. Only defer to an actual competing picker.
+    return picker >= 0 || errno != EWOULDBLOCK
+  }
+  func endPicker() {
+    if picker >= 0 { close(picker) }
+    picker = -1
+  }
+  func acquire() -> Bool {
+    fd = lock("feedback.lock")
+    return fd >= 0
+  }
+  func release() {
+    if fd >= 0 { close(fd) }
+    fd = -1
+  }
+}
+
 @MainActor final class Feedback {
   static let shared: Feedback = {
     let panel = FeedbackPanel()
-    return Feedback(show: panel.show, hide: { panel.orderOut(nil) }, screens: FeedbackScreen.current)
+    return Feedback(show: panel.show, hide: { panel.orderOut(nil) }, screens: FeedbackScreen.current,
+      peer: FeedbackPeer(directory: cache, window: panel.windowNumber))
   }()
 
   private let record: (CaptureResult) throws -> Void
   private let show: (CaptureNotice) throws -> Void
   private let hide: () -> Void
+  private let peer: FeedbackPeer?
   private let screens: () -> [FeedbackScreen]
   private let now: () -> Date
   private let after: (TimeInterval, @escaping () -> Void) -> Void
@@ -758,7 +822,7 @@ struct CaptureNotice {
   init(
     record: @escaping (CaptureResult) throws -> Void = { _ in },
     show: @escaping (CaptureNotice) throws -> Void, hide: @escaping () -> Void,
-    screens: @escaping () -> [FeedbackScreen] = { [] },
+    screens: @escaping () -> [FeedbackScreen] = { [] }, peer: FeedbackPeer? = nil,
     now: @escaping () -> Date = Date.init,
     after: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, dismiss in
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) { dismiss() }
@@ -770,6 +834,24 @@ struct CaptureNotice {
     self.screens = screens
     self.now = now
     self.after = after
+    self.peer = peer
+    peer?.replaced = { [weak self] in self?.dismiss() }
+  }
+
+  // The system picker takes an exclusion snapshot. Don't let another
+  // standalone picker open and introduce a new panel during selection.
+  func beginPicker() -> SCContentSharingPickerConfiguration? {
+    guard peer?.beginPicker() != false else { return nil }
+    var config = SCContentSharingPickerConfiguration()
+    config.allowedPickerModes = [.singleWindow]
+    config.excludedWindowIDs = excludedWindows
+    return config
+  }
+  func endPicker() { peer?.endPicker() }
+
+  var excludedWindows: [Int] {
+    guard let peer else { return [] }
+    return Array(Set([peer.window, peer.current].compactMap { $0 }))
   }
 
   func sourceDisplay(for window: CGRect) -> CGDirectDisplayID? {
@@ -786,28 +868,52 @@ struct CaptureNotice {
   }
 
   private var active: UUID?
+  private var onDismiss: (() -> Void)?
+
+  func whenDismissed(_ completion: @escaping () -> Void) {
+    guard active != nil else { completion(); return }
+    onDismiss = completion
+  }
 
   private func dismiss() {
     guard active != nil else { return }
     active = nil
     hide()
+    peer?.release()
+    let completion = onDismiss
+    onDismiss = nil
+    completion?()
   }
 
   func report(_ outcome: CaptureOutcome, message: String? = nil, display: CGDirectDisplayID? = nil) {
     try? record(CaptureResult(outcome: outcome, timestamp: now()))
     dismiss()
-    do {
-      let available = screens()
-      let frame = available.first { $0.id == display }?.visible ?? available.first?.visible
-      try show(CaptureNotice(outcome: outcome, message: message, visibleFrame: frame))
-      let id = UUID()
-      active = id
-      after(outcome.duration) {
-        if self.active == id { self.dismiss() }
+    let id = UUID()
+    active = id
+    peer?.request()
+    func present(_ retries: Int) {
+      guard active == id else { return }
+      if let peer {
+        guard peer.current == peer.window else { dismiss(); return }
+        if !peer.acquire() {
+          guard retries > 0 else { dismiss(); return }
+          after(0.02) { present(retries - 1) }
+          return
+        }
       }
-    } catch {
-      // Feedback is best effort. Never propagate a display failure back to delivery.
+      do {
+        let available = screens()
+        let frame = available.first { $0.id == display }?.visible ?? available.first?.visible
+        try show(CaptureNotice(outcome: outcome, message: message, visibleFrame: frame))
+        after(outcome.duration) {
+          if self.active == id { self.dismiss() }
+        }
+      } catch {
+        // Feedback is best effort. Never propagate a display failure back to delivery.
+        dismiss()
+      }
     }
+    present(25)
   }
 }
 
@@ -1187,9 +1293,10 @@ func configuration(_ filter: SCContentFilter) throws -> SCStreamConfiguration {
 func screenshot(_ filter: SCContentFilter) async throws -> CGImage {
   try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration(filter))
 }
-func pickedWindow(_ filter: SCContentFilter) async throws -> (image: CGImage, frame: CGRect?) {
+func pickedWindow(_ filter: SCContentFilter, excluding: [Int]) async throws -> (image: CGImage, frame: CGRect?) {
   #if compiler(>=6.1)
     if #available(macOS 15.2, *), let window = filter.includedWindows.first {
+      guard !excluding.contains(Int(window.windowID)) else { throw Failure("Choose an app window.") }
       return (try await screenshot(filter), window.frame)
     }
   #endif
@@ -1508,13 +1615,15 @@ struct Trigger {
   }
   @objc func pick() {
     guard !busy else { return }
+    guard let config = Feedback.shared.beginPicker() else {
+      if mode == "pick" { exit(0) }
+      return
+    }
     busy = true
     settings = options()
     selection = ChatIdentity.capture()
     let picker = SCContentSharingPicker.shared
-    var cfg = SCContentSharingPickerConfiguration()
-    cfg.allowedPickerModes = [.singleWindow]
-    picker.defaultConfiguration = cfg
+    picker.defaultConfiguration = config
     picker.add(self)
     picker.isActive = true
     picker.present(using: .window)
@@ -1523,6 +1632,7 @@ struct Trigger {
     let picker = SCContentSharingPicker.shared
     picker.remove(self)
     picker.isActive = false
+    Feedback.shared.endPicker()
     busy = false
     if mode == "pick" { exit(0) }
   }
@@ -1542,7 +1652,7 @@ struct Trigger {
   ) {
     Task { @MainActor in
       do {
-        let source = try await pickedWindow(filter)
+        let source = try await pickedWindow(filter, excluding: Feedback.shared.excludedWindows)
         let display = source.frame.flatMap { Feedback.shared.sourceDisplay(for: $0) }
         try await deliver(source.image, nil, self.settings, pinned: self.selection, display: display)
       } catch { alert("Window capture failed", error.localizedDescription) }

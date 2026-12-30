@@ -105,11 +105,11 @@
     }
   }
 
-  func presenter() -> Feedback {
+  func presenter(peer: FeedbackPeer? = nil) -> Feedback {
     Feedback(
       record: { self.results.append($0) },
       show: { self.visible = $0 }, hide: { self.visible = nil },
-      screens: { self.screens },
+      screens: { self.screens }, peer: peer,
       now: { Date(timeIntervalSince1970: self.now) },
       after: { self.pending.append((self.now + $0, $1)) })
   }
@@ -145,12 +145,53 @@
   desktop.advance(to: 2)
   feedback.report(.attached, display: primary.id)
   desktop.advance(to: 2.5)
-  feedback.report(.copied, display: above.id)
-  desktop.advance(to: 3.999)
-  precondition(desktop.visible?.outcome == .copied && desktop.visible?.visibleFrame == above.visible)
-  desktop.advance(to: 4)
+  feedback.report(.permissionRequired, display: above.id)
+  desktop.advance(to: 8.499)
+  precondition(desktop.visible?.outcome == .permissionRequired && desktop.visible?.visibleFrame == above.visible)
+  desktop.advance(to: 8.5)
   precondition(desktop.visible == nil)
-  print("PASS: a new notification on another display gets its full duration")
+  feedback.report(.permissionRequired)
+  var firstDone = false, latestDone = false
+  feedback.whenDismissed { firstDone = true }
+  desktop.advance(to: 14)
+  precondition(!firstDone)
+  feedback.report(.attached)
+  feedback.whenDismissed { latestDone = true }
+  desktop.advance(to: 14.999)
+  precondition(firstDone && !latestDone && desktop.visible?.outcome == .attached)
+  desktop.advance(to: 15)
+  precondition(latestDone && desktop.visible == nil)
+  print("PASS: long and short replacements get their full duration and finish the previous notice")
+}
+
+@MainActor func testPeerFeedback() async {
+  let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try! FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: temp) }
+  let first = FeedbackDesktop(), next = FeedbackDesktop()
+  let original = first.presenter(peer: FeedbackPeer(directory: temp, window: 101))
+  let replacement = next.presenter(peer: FeedbackPeer(directory: temp, window: 102))
+  original.report(.permissionRequired)
+  precondition(first.visible?.outcome == .permissionRequired)
+  let picker = replacement.beginPicker()
+  precondition(picker?.allowedPickerModes == .singleWindow && picker?.excludedWindowIDs.contains(101) == true)
+  precondition(original.beginPicker() == nil)
+  var finished = false
+  original.whenDismissed { finished = true }
+  replacement.report(.attached)
+  for _ in 0..<100 where !finished { await pause(5) }
+  precondition(finished && first.visible == nil)
+  next.advance(to: 0.1)
+  replacement.endPicker()
+  precondition(next.visible?.outcome == .attached)
+  precondition(original.beginPicker()?.excludedWindowIDs.contains(102) == true)
+  original.endPicker()
+  first.advance(to: 6)
+  next.advance(to: 1.099)
+  precondition(next.visible?.outcome == .attached)
+  next.advance(to: 1.1)
+  precondition(next.visible == nil)
+  print("PASS: a second picker excludes the first panel and replaces it before showing its own")
 }
 
 @MainActor func testSuccessFeedback() async {
@@ -286,6 +327,7 @@
 
 Task { @MainActor in
   await testDisplayFeedback()
+  await testPeerFeedback()
   await testDeliveryWarnings()
   await testSuccessFeedback()
   exit(await testRouting() == 0 ? 0 : 1)
