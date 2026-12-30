@@ -94,6 +94,7 @@
 @MainActor final class FeedbackDesktop {
   var now = 0.0
   var results = [CaptureResult]()
+  var notifications: String?
   var visible: CaptureNotice?
   private var pending = [(TimeInterval, () -> Void)]()
 
@@ -107,6 +108,7 @@
   func presenter() -> Feedback {
     Feedback(
       record: { self.results.append($0) },
+      notifications: { self.notifications },
       show: { self.visible = $0 }, hide: { self.visible = nil },
       now: { Date(timeIntervalSince1970: self.now) },
       after: { self.pending.append((self.now + $0, $1)) })
@@ -277,7 +279,32 @@
   }
 }
 
+@MainActor func testNotificationModes() {
+  let problems: [CaptureOutcome] = [
+    .deliveryFailed, .unconfirmed, .clipboardChanged, .operationFailed, .permissionRequired
+  ]
+  let all = CaptureOutcome.allCases
+  let modes: [(String?, [CaptureOutcome])] = [
+    (nil, all), ("errors", problems), ("off", []), ("all", all), ("legacy", all)
+  ]
+  let desktop = FeedbackDesktop()
+  let feedback = desktop.presenter()
+  for (mode, shown) in modes {
+    desktop.notifications = mode
+    for outcome in all {
+      let previous = desktop.results.count
+      feedback.report(outcome)
+      precondition(desktop.results.count == previous + 1 && desktop.results.last?.outcome == outcome)
+      precondition(desktop.visible?.outcome == (shown.contains(outcome) ? outcome : nil),
+        "Unexpected notification for \(outcome) with \(mode ?? "missing") setting")
+      desktop.advance(to: desktop.now + 6)
+    }
+  }
+  print("PASS: live notification modes filter all outcomes without skipping Last capture")
+}
+
 Task { @MainActor in
+  testNotificationModes()
   await testDeliveryWarnings()
   try! await testLastCapture()
   await testSuccessFeedback()

@@ -556,3 +556,27 @@ test('an open panel gets the latest replacement while muted without launching a 
   assert.deepEqual(events.at(-1),{name:'capture.changed',state:latest})
   assert.deepEqual(calls,initialCalls)
 })
+
+test('notification changes reach the running helper and survive a fresh worker cache',async t=>{
+  const {mount,session,calls,deactivate}=await harness(t)
+  const file=join(dirname(session),'settings.json')
+  const settings={target:'copy',shortcut:'alternate',text:true}
+  const helperSettings=()=>JSON.parse(readFileSync(file,'utf8'))
+  const {panels,changed}=mount(settings)
+  assert.equal((await panels.status()).running,true)
+  assert.deepEqual(helperSettings(),settings)
+  const initialCalls=[...calls]
+  for(const mode of ['errors','all','off']){
+    settings.notifications=mode
+    changed()
+    // A status request itself rewrites settings. Wait for the change event alone.
+    for(let i=0;i<50 && helperSettings().notifications!==mode;i++) await wait(10)
+    assert.deepEqual(helperSettings(),settings)
+    assert.deepEqual(calls,initialCalls)
+  }
+  deactivate()
+  await unlink(file)
+  const restarted=mount({...settings})
+  assert.equal((await restarted.panels.status()).running,true)
+  assert.deepEqual(helperSettings(),{target:'copy',shortcut:'alternate',text:true,notifications:'off'})
+})

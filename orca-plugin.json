@@ -135,6 +135,22 @@
         "default": "both"
       },
       {
+        "key": "notifications",
+        "title": "Notifications",
+        "type": "string",
+        "enum": [
+          "all",
+          "errors",
+          "off"
+        ],
+        "enumLabels": [
+          "All",
+          "Errors only",
+          "Off"
+        ],
+        "default": "all"
+      },
+      {
         "key": "text",
         "title": "Preview window text",
         "description": "The preview may include offscreen text. Approved text appears below the screenshot.",

@@ -728,10 +728,13 @@ struct CaptureNotice {
 @MainActor final class Feedback {
   static let shared: Feedback = {
     let panel = FeedbackPanel()
-    return Feedback(record: { try $0.save(in: cache) }, show: panel.show, hide: { panel.orderOut(nil) })
+    return Feedback(record: { try $0.save(in: cache) },
+      notifications: { options()["notifications"] as? String },
+      show: panel.show, hide: { panel.orderOut(nil) })
   }()
 
   private let record: (CaptureResult) throws -> Void
+  private let notifications: () -> String?
   private let show: (CaptureNotice) throws -> Void
   private let hide: () -> Void
   private let now: () -> Date
@@ -739,6 +742,7 @@ struct CaptureNotice {
 
   init(
     record: @escaping (CaptureResult) throws -> Void = { _ in },
+    notifications: @escaping () -> String? = { nil },
     show: @escaping (CaptureNotice) throws -> Void, hide: @escaping () -> Void,
     now: @escaping () -> Date = Date.init,
     after: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, dismiss in
@@ -746,6 +750,7 @@ struct CaptureNotice {
     }
   ) {
     self.record = record
+    self.notifications = notifications
     self.show = show
     self.hide = hide
     self.now = now
@@ -754,6 +759,11 @@ struct CaptureNotice {
 
   func report(_ outcome: CaptureOutcome, message: String? = nil) {
     try? record(CaptureResult(outcome: outcome, timestamp: now()))
+    switch notifications() {
+    case "off": return
+    case "errors" where !outcome.isProblem: return
+    default: break
+    }
     do {
       try show(CaptureNotice(outcome: outcome, message: message))
       after(outcome.duration, hide)

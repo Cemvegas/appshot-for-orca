@@ -53,6 +53,7 @@ export default function Panel(){
   const info=read(state),busy=!!read(pending),opt=read(prefs)
   const shortcut=info.running==null?'Unknown':info.running?'On':'Off'
   const ready=info.ax && info.post
+  const notifications=opt.notifications==='errors'||opt.notifications==='off'?opt.notifications:'all'
   const keys=opt.shortcut==='alternate'?'⌃ ⌥ ⌘':'Left ⌘ and Right ⌘'
   return <Stack gap="md">
     <Row justify="between"><Heading>AppShot for Orca</Heading><Badge tone="accent">{busy?'Working…':shortcut}</Badge></Row>
@@ -73,6 +74,9 @@ export default function Panel(){
     {opt.target==='current'?<Text muted size="xs">Uses the selected Orca chat, even when tabs share a name.{info.targetID?' Last checked · '+info.targetID:''}</Text>:null}
     {opt.target==='new'||opt.target==='auto'?<Text muted size="xs">New tabs use Orca’s ⌘⌥T shortcut. AppShot checks the destination before pasting.</Text>:null}
     <Select label="Global shortcut" value={String(opt.shortcut??'both')} options={[{value:'both',label:'Left ⌘ + Right ⌘'},{value:'alternate',label:'⌃ ⌥ ⌘'}]} onChange={v=>settings.set('shortcut',v)}/>
+    <Select label="Notifications" value={notifications} options={[
+      {value:'all',label:'All'},{value:'errors',label:'Errors only'},{value:'off',label:'Off'}
+    ]} onChange={v=>settings.set('notifications',v)}/>
     <Switch label="Preview window text" checked={opt.text===true} onChange={v=>settings.set('text',v)}/>
     <Text muted size="xs">Shortcut captures may include offscreen text. Review it before adding it below the screenshot.</Text>
     <Separator/>

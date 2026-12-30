@@ -119,3 +119,34 @@ test('a slow refresh cannot erase a newer live capture',async()=>{
  assert.deepEqual(view.errors,[])
  await view.unmount()
 })
+
+test('Notifications defaults to All and remembers each selection across panel openings',async()=>{
+ const host=mockHost({settings:{target:'copy',text:true},requests:{status:{running:false}}})
+ const control={label:'Notifications'}
+ let view=await mount(panel,{host})
+ assert.equal(view.valueOf(control),'all')
+ assert.deepEqual(view.find(control)?.props.options,[
+   {value:'all',label:'All'},{value:'errors',label:'Errors only'},{value:'off',label:'Off'}
+ ])
+ for(const mode of ['errors','off','all']){
+   await view.select(control,mode)
+   assert.equal(view.valueOf(control),mode)
+   assert.equal(host.data().settings.notifications,mode)
+   assert.deepEqual(view.errors,[])
+   await view.unmount()
+   view=await mount(panel,{host})
+   assert.equal(view.valueOf(control),mode)
+   assert.equal(view.valueOf({label:'Chat destination'}),'copy')
+   assert.equal(view.valueOf({label:'Preview window text'}),true)
+   assert.equal(view.find({role:'status'})?.text,'Off')
+ }
+ await view.unmount()
+})
+
+test('an unknown saved Notifications value displays All',async()=>{
+ const host=mockHost({settings:{notifications:'legacy'},requests:{status:{running:true}}})
+ const view=await mount(panel,{host})
+ assert.equal(view.valueOf({label:'Notifications'}),'all')
+ assert.deepEqual(view.errors,[])
+ await view.unmount()
+})
