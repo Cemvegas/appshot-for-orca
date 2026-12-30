@@ -36,7 +36,7 @@ You’ll need **macOS 14.2 or later**, **Orca 1.4.300 or later**, the Orca CLI a
 2. For a local installation instead, extract the [release archive](https://github.com/Cemvegas/appshot-for-orca/releases/latest) and run `orca plugin install . --json` in the folder containing `orca-plugin.json`. Choose one installation method to avoid running two shortcut listeners.
 3. Review the access request. If you trust the code, run the approval command printed by Orca. AppShot runs a [Node.js worker](src/worker.mjs) with your account’s access and compiles its [Swift helper](native/Pencere.swift) locally on first use.
 4. Open **AppShot for Orca** in the sidebar. Click **Request permissions** if prompted, grant access in **System Settings → Privacy & Security**, then click **Refresh**.
-5. Click **Enable shortcut**. Use **Test capture** to check a red and blue sample window without touching your clipboard or draft.
+5. The shortcut starts automatically when Orca loads AppShot. If the panel shows **Off**, click **Enable shortcut** to turn it on. Use **Test capture** to check a red and blue sample window without touching your clipboard or draft.
 
 | macOS permission | What it enables |
 | --- | --- |
@@ -51,7 +51,9 @@ You’ll need **macOS 14.2 or later**, **Orca 1.4.300 or later**, the Orca CLI a
 
 **Prefer a picker?** Click **Choose window** or press <kbd>⌘</kbd> + <kbd>⌥</kbd> + <kbd>⇧</kbd> + <kbd>P</kbd>. The macOS picker lets you select one window and skips text extraction.
 
-Use **Disable shortcut** in the sidebar or Mac menu bar before disabling the plugin. The shortcut listener also exits when Orca quits.
+You can close the sidebar. The shortcut stays active until you quit Orca or disable AppShot. When you reopen Orca, the shortcut starts again automatically.
+
+To keep the shortcut off across restarts, choose **Disable shortcut** in the sidebar, the command palette or the Mac menu bar. Choose **Enable shortcut** to turn it back on.
 
 ## Chat destinations
 
@@ -70,13 +72,14 @@ Opening a new tab requires Orca’s default ⌘⌥T shortcut and a default agent
 - **Storage.** AppShot keeps no screenshot archive and makes no network requests. Orca can store pasted attachments on disk, even before you send a message.
 - **Window text.** **Preview window text** is off by default. When enabled for shortcut captures, it can include offscreen information. Review the text before choosing **Include text**. Approved text appears below the screenshot in the same PNG.
 - **Chat selection.** AppShot uses macOS Accessibility and reads tab layout data from Orca’s local `profile-state.db` in read-only mode. It uses tab and session identifiers to check the destination. If layout data is unavailable, **Selected chat** can use a stable window, selected tab and message box.
-- **Local files.** The compiled helper, preferences, listener state and latest delivery result are under `~/Library/Caches/local.pencere/`. The `last-result` file holds one status code, with no screenshot, title or session ID. The internal plugin ID remains `pencere` for compatibility.
+- **Local files.** The compiled helper, cached settings, listener state and latest delivery result are under `~/Library/Caches/local.pencere/`. The `last-result` file holds one status code, with no screenshot, title or session ID. AppShot remembers your choice to disable the shortcut using an empty file at `~/Library/Application Support/local.pencere/shortcut-disabled`. The internal plugin ID remains `pencere` for compatibility.
 
 ## Troubleshooting
 
 | Symptom | What to try |
 | --- | --- |
-| The shortcut does nothing | Check that the sidebar says **On**. Click **Refresh**, check permissions and try **Test capture**. |
+| The shortcut does nothing | Click **Refresh** in the sidebar. If the shortcut is **Off**, click **Enable shortcut**. Check permissions and try **Test capture**. |
+| The listener stopped unexpectedly | AppShot retries after 1, 3 and 10 seconds. If all three attempts fail, choose **Enable shortcut** to try again. |
 | The screenshot stays on the clipboard | Select the intended chat and press ⌘V. If you just switched workspaces, wait for the chat to load before the next capture. |
 | AppShot can’t confirm the attachment | Check the draft for a thumbnail before pasting again. AppShot never retries the paste command automatically. |
 | Orca can’t open a new agent tab | Check the ⌘⌥T binding or use **Selected chat**. |
