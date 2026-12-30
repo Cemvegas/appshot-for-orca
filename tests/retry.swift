@@ -95,6 +95,7 @@
   var now = 0.0
   var results = [CaptureResult]()
   var visible: CaptureNotice?
+  var screens = [FeedbackScreen]()
   private var pending = [(TimeInterval, () -> Void)]()
 
   func advance(to time: TimeInterval) {
@@ -108,9 +109,48 @@
     Feedback(
       record: { self.results.append($0) },
       show: { self.visible = $0 }, hide: { self.visible = nil },
+      screens: { self.screens },
       now: { Date(timeIntervalSince1970: self.now) },
       after: { self.pending.append((self.now + $0, $1)) })
   }
+}
+
+@MainActor func testDisplayFeedback() async {
+  let desktop = FeedbackDesktop()
+  let feedback = desktop.presenter()
+  let primary = FeedbackScreen(id: 1, bounds: CGRect(x: 0, y: 0, width: 1200, height: 900),
+    visible: CGRect(x: 0, y: 80, width: 1200, height: 790))
+  let left = FeedbackScreen(id: 2, bounds: CGRect(x: -900, y: 0, width: 900, height: 900),
+    visible: CGRect(x: -900, y: 0, width: 900, height: 870))
+  let above = FeedbackScreen(id: 3, bounds: CGRect(x: 0, y: -800, width: 900, height: 800),
+    visible: CGRect(x: 0, y: 940, width: 900, height: 730))
+  desktop.screens = [primary, left, above]
+  let source = feedback.sourceDisplay(for: CGRect(x: 20, y: -350, width: 400, height: 400))
+  await routeDelivery(.current, feedback: feedback, display: source,
+    copy: { 1 }, unchanged: { _ in true }) { _, _ in true }
+  precondition(desktop.visible?.placement(for: CGSize(width: 68, height: 60)) ==
+    CGRect(x: 416, y: 960, width: 68, height: 60))
+  print("PASS: attachment feedback stays above the source display's Dock after delivery")
+
+  let other = feedback.sourceDisplay(for: CGRect(x: -120, y: 0, width: 150, height: 100))
+  feedback.report(.copied, display: other)
+  precondition(desktop.visible?.visibleFrame == left.visible)
+  desktop.screens = [primary, above]
+  feedback.report(.copied, display: other)
+  precondition(desktop.visible?.visibleFrame == primary.visible)
+  feedback.report(.copied, display: feedback.sourceDisplay(for: .zero))
+  precondition(desktop.visible?.visibleFrame == primary.visible)
+  print("PASS: disconnected and unknown capture displays fall back to the primary screen")
+
+  desktop.advance(to: 2)
+  feedback.report(.attached, display: primary.id)
+  desktop.advance(to: 2.5)
+  feedback.report(.copied, display: above.id)
+  desktop.advance(to: 3.999)
+  precondition(desktop.visible?.outcome == .copied && desktop.visible?.visibleFrame == above.visible)
+  desktop.advance(to: 4)
+  precondition(desktop.visible == nil)
+  print("PASS: a new notification on another display gets its full duration")
 }
 
 @MainActor func testSuccessFeedback() async {
@@ -204,6 +244,7 @@
 }
 
 Task { @MainActor in
+  await testDisplayFeedback()
   await testSuccessFeedback()
   exit(await testRouting() == 0 ? 0 : 1)
 }

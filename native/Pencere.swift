@@ -4,6 +4,7 @@ import ApplicationServices
 // accessibility tree without taking focus or sending any keystrokes.
 import SQLite3
 import ScreenCaptureKit
+import VideoToolbox
 
 let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
   "Library/Caches/local.pencere")
@@ -627,8 +628,31 @@ struct CaptureResult {
   let timestamp: Date
 }
 
+// ScreenCaptureKit reports global Quartz points. AppKit places the panel in
+// bottom-up screen coordinates. Only the display ID survives delivery.
+struct FeedbackScreen {
+  let id: CGDirectDisplayID
+  let bounds: CGRect
+  let visible: CGRect
+
+  @MainActor static func current() -> [FeedbackScreen] {
+    NSScreen.screens.compactMap { screen in
+      guard let id = screen.deviceDescription[.init("NSScreenNumber")] as? CGDirectDisplayID
+      else { return nil }
+      return FeedbackScreen(id: id, bounds: CGDisplayBounds(id), visible: screen.visibleFrame)
+    }
+  }
+}
+
 struct CaptureNotice {
   let outcome: CaptureOutcome
+  var visibleFrame: CGRect?
+  func placement(for size: CGSize) -> CGRect? {
+    guard let frame = visibleFrame, size.width <= frame.width, size.height <= frame.height
+    else { return nil }
+    return CGRect(x: round(frame.midX - size.width / 2),
+      y: min(frame.minY + 20, frame.maxY - size.height), width: size.width, height: size.height)
+  }
   var symbol: String {
     switch outcome {
     case .attached: return "checkmark.circle.fill"
@@ -663,7 +687,7 @@ struct CaptureNotice {
   }
 
   func show(_ notice: CaptureNotice) throws {
-    guard let frame = NSScreen.main?.visibleFrame,
+    guard notice.visibleFrame != nil,
       let symbol = NSImage(systemSymbolName: notice.symbol,
         accessibilityDescription: notice.outcome == .attached ? "Screenshot attached" : "Screenshot copied")
     else { throw Failure("Feedback unavailable.") }
@@ -681,8 +705,8 @@ struct CaptureNotice {
     icon.contentTintColor = notice.color
     surface.addSubview(icon)
     let size = surface.frame.size
-    setFrame(NSRect(x: round(frame.midX - size.width / 2), y: frame.minY + 20,
-      width: size.width, height: size.height), display: false)
+    guard let frame = notice.placement(for: size) else { throw Failure("No space for feedback.") }
+    setFrame(frame, display: false)
     contentView = surface
     orderFrontRegardless()
   }
@@ -691,18 +715,20 @@ struct CaptureNotice {
 @MainActor final class Feedback {
   static let shared: Feedback = {
     let panel = FeedbackPanel()
-    return Feedback(show: panel.show, hide: { panel.orderOut(nil) })
+    return Feedback(show: panel.show, hide: { panel.orderOut(nil) }, screens: FeedbackScreen.current)
   }()
 
   private let record: (CaptureResult) throws -> Void
   private let show: (CaptureNotice) throws -> Void
   private let hide: () -> Void
+  private let screens: () -> [FeedbackScreen]
   private let now: () -> Date
   private let after: (TimeInterval, @escaping () -> Void) -> Void
 
   init(
     record: @escaping (CaptureResult) throws -> Void = { _ in },
     show: @escaping (CaptureNotice) throws -> Void, hide: @escaping () -> Void,
+    screens: @escaping () -> [FeedbackScreen] = { [] },
     now: @escaping () -> Date = Date.init,
     after: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, dismiss in
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) { dismiss() }
@@ -711,16 +737,46 @@ struct CaptureNotice {
     self.record = record
     self.show = show
     self.hide = hide
+    self.screens = screens
     self.now = now
     self.after = after
   }
 
-  func report(_ outcome: CaptureOutcome) {
+  func sourceDisplay(for window: CGRect) -> CGDirectDisplayID? {
+    var best: CGDirectDisplayID?
+    var area: CGFloat = 0
+    for screen in screens() {
+      let overlap = screen.bounds.intersection(window)
+      if overlap.width * overlap.height > area {
+        best = screen.id
+        area = overlap.width * overlap.height
+      }
+    }
+    return best
+  }
+
+  private var active: UUID?
+
+  private func dismiss() {
+    guard active != nil else { return }
+    active = nil
+    hide()
+  }
+
+  func report(_ outcome: CaptureOutcome, display: CGDirectDisplayID? = nil) {
     try? record(CaptureResult(outcome: outcome, timestamp: now()))
     guard !outcome.isProblem else { return }
+    dismiss()
     do {
-      try show(CaptureNotice(outcome: outcome))
-      after(outcome.duration, hide)
+      let available = screens()
+      var notice = CaptureNotice(outcome: outcome)
+      notice.visibleFrame = available.first { $0.id == display }?.visible ?? available.first?.visible
+      try show(notice)
+      let id = UUID()
+      active = id
+      after(outcome.duration) {
+        if self.active == id { self.dismiss() }
+      }
     } catch {
       // Feedback is best effort. Never propagate a display failure back to delivery.
     }
@@ -728,7 +784,7 @@ struct CaptureNotice {
 }
 
 @discardableResult @MainActor func routeDelivery(
-  _ target: PasteMode, feedback: Feedback,
+  _ target: PasteMode, feedback: Feedback, display: CGDirectDisplayID? = nil,
   copy: () throws -> Int, unchanged: (Int) -> Bool,
   attach: (Int, @escaping () -> Void) async -> Bool
 ) async rethrows -> CaptureOutcome {
@@ -744,7 +800,7 @@ struct CaptureNotice {
   } else {
     outcome = unchanged(change) ? .deliveryFailed : .clipboardChanged
   }
-  feedback.report(outcome)
+  feedback.report(outcome, display: display)
   return outcome
 }
 
@@ -1077,7 +1133,7 @@ func windowID(_ pid: pid_t) -> CGWindowID? {
   }
   return nil
 }
-func frontFilter(_ pid: pid_t, _ id: CGWindowID) async throws -> SCContentFilter {
+func frontFilter(_ pid: pid_t, _ id: CGWindowID) async throws -> (filter: SCContentFilter, frame: CGRect) {
   let all = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
   guard
     let window = all.windows.first(where: {
@@ -1085,9 +1141,9 @@ func frontFilter(_ pid: pid_t, _ id: CGWindowID) async throws -> SCContentFilter
         && $0.windowLayer == 0
     })
   else { throw Failure("The window closed or was hidden.") }
-  return SCContentFilter(desktopIndependentWindow: window)
+  return (SCContentFilter(desktopIndependentWindow: window), window.frame)
 }
-func screenshot(_ filter: SCContentFilter) async throws -> CGImage {
+func configuration(_ filter: SCContentFilter) throws -> SCStreamConfiguration {
   guard filter.style == .window else { throw Failure("Choose a single window.") }
   let c = SCStreamConfiguration()
   let rect = filter.contentRect
@@ -1098,7 +1154,29 @@ func screenshot(_ filter: SCContentFilter) async throws -> CGImage {
   c.showsCursor = false
   c.ignoreShadowsSingleWindow = true
   c.captureResolution = .best
-  return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: c)
+  return c
+}
+func screenshot(_ filter: SCContentFilter) async throws -> CGImage {
+  try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration(filter))
+}
+func pickedWindow(_ filter: SCContentFilter) async throws -> (image: CGImage, frame: CGRect?) {
+  #if compiler(>=6.1)
+    if #available(macOS 15.2, *), let window = filter.includedWindows.first {
+      return (try await screenshot(filter), window.frame)
+    }
+  #endif
+  // Older pickers don't expose the selected window. Use the onscreen location
+  // from the same frame without requesting access to all shareable content.
+  let sample = try await SCScreenshotManager.captureSampleBuffer(
+    contentFilter: filter, configuration: configuration(filter))
+  let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+    as? [[SCStreamFrameInfo: Any]]
+  let rect = attachments?.first?[.screenRect] as? NSDictionary
+  var image: CGImage?
+  guard let buffer = sample.imageBuffer,
+    VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) == noErr, let image
+  else { throw Failure("Couldn’t capture the window.") }
+  return (image, rect.flatMap { CGRect(dictionaryRepresentation: $0) })
 }
 func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   guard AXIsProcessTrusted(), app.isActive, windowID(app.processIdentifier) == id,
@@ -1241,7 +1319,7 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
 }
 @MainActor func deliver(
   _ image: CGImage, _ text: String?, _ settings: [String: Any],
-  pinned: ChatIdentity.Pinned?
+  pinned: ChatIdentity.Pinned?, display: CGDirectDisplayID?
 ) async throws {
   let output: CGImage
   do { output = try preview(image, text) } catch is CancellationError { return }
@@ -1251,7 +1329,7 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   let target = PasteMode(rawValue: settings["target"] as? String ?? "current") ?? .copy
   var reason = DeliveryStage.snapshot
   let outcome = try await routeDelivery(
-    target, feedback: .shared,
+    target, feedback: .shared, display: display,
     copy: {
       board.clearContents()
       guard board.setData(data, forType: .png) else {
@@ -1399,9 +1477,10 @@ struct Trigger {
     Task {
       defer { busy = false }
       do {
-        let filter = try await frontFilter(pid, id)
+        let source = try await frontFilter(pid, id)
+        let display = Feedback.shared.sourceDisplay(for: source.frame)
         guard app.isActive, windowID(pid) == id else { throw Failure("The selected window changed.") }
-        let image = try await screenshot(filter)
+        let image = try await screenshot(source.filter)
         let text = settings["text"] as? Bool == true ? accessible(app, id) : nil
         for _ in 0..<100 {
           if CGEventSource.flagsState(.combinedSessionState).rawValue & 0x1c0000 == 0 { break }
@@ -1410,7 +1489,7 @@ struct Trigger {
         guard app.isActive, windowID(pid) == id else {
           throw Failure("The window changed. The screenshot wasn’t attached.")
         }
-        try await deliver(image, text, settings, pinned: destination)
+        try await deliver(image, text, settings, pinned: destination, display: display)
       } catch { alert("Window capture failed", error.localizedDescription) }
     }
   }
@@ -1450,8 +1529,9 @@ struct Trigger {
   ) {
     Task { @MainActor in
       do {
-        let img = try await screenshot(filter)
-        try await deliver(img, nil, self.settings, pinned: self.selection)
+        let source = try await pickedWindow(filter)
+        let display = source.frame.flatMap { Feedback.shared.sourceDisplay(for: $0) }
+        try await deliver(source.image, nil, self.settings, pinned: self.selection, display: display)
       } catch { alert("Window capture failed", error.localizedDescription) }
       self.finish()
     }
@@ -1475,7 +1555,7 @@ struct Trigger {
   w.display()
   defer { w.orderOut(nil) }
   await pause(450)
-  let filter = try await frontFilter(getpid(), CGWindowID(w.windowNumber))
+  let filter = try await frontFilter(getpid(), CGWindowID(w.windowNumber)).filter
   let img = try await screenshot(filter)
   guard let combined = appendix(img, "Window text test"), combined.height > img.height,
     combined.width >= img.width
