@@ -612,6 +612,14 @@ enum CaptureOutcome: String, CaseIterable {
   case attached, copied, deliveryFailed, unconfirmed, clipboardChanged, operationFailed, permissionRequired
 
   var isProblem: Bool { self != .attached && self != .copied }
+  var guidance: String? {
+    switch self {
+    case .deliveryFailed: return "Couldn’t attach. Press ⌘V in the intended chat."
+    case .clipboardChanged: return "Clipboard changed. Capture the window again."
+    case .unconfirmed: return "Check the draft before pasting again."
+    default: return nil
+    }
+  }
   var duration: TimeInterval {
     switch self {
     case .attached: return 1
@@ -629,6 +637,13 @@ struct CaptureResult {
 
 struct CaptureNotice {
   let outcome: CaptureOutcome
+  let message: String?
+
+  init(outcome: CaptureOutcome, message: String? = nil) {
+    self.outcome = outcome
+    self.message = message ?? outcome.guidance
+  }
+
   var symbol: String {
     switch outcome {
     case .attached: return "checkmark.circle.fill"
@@ -665,19 +680,33 @@ struct CaptureNotice {
   func show(_ notice: CaptureNotice) throws {
     guard let frame = NSScreen.main?.visibleFrame,
       let symbol = NSImage(systemSymbolName: notice.symbol,
-        accessibilityDescription: notice.outcome == .attached ? "Screenshot attached" : "Screenshot copied")
+        accessibilityDescription: notice.outcome.isProblem ? "Warning"
+          : notice.outcome == .attached ? "Screenshot attached" : "Screenshot copied")
     else { throw Failure("Feedback unavailable.") }
 
     let surface = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 68, height: 60))
+    if let text = notice.message {
+      let label = NSTextField(wrappingLabelWithString: text)
+      label.font = .systemFont(ofSize: 14, weight: .medium)
+      label.textColor = .labelColor
+      label.preferredMaxLayoutWidth = max(1, min(300, frame.width - 100))
+      let size = label.fittingSize
+      let height = max(60, ceil(size.height) + 24)
+      surface.setFrameSize(NSSize(width: 60 + ceil(size.width) + 16, height: height))
+      label.frame = NSRect(x: 60, y: floor((height - size.height) / 2),
+        width: ceil(size.width), height: ceil(size.height))
+      surface.addSubview(label)
+    }
     surface.material = .popover
     surface.blendingMode = .behindWindow
     surface.state = .active
     surface.wantsLayer = true
     surface.layer?.cornerRadius = 18
     surface.layer?.masksToBounds = true
-    let icon = NSImageView(frame: surface.bounds)
+    let icon = NSImageView(frame: NSRect(x: 0, y: 0,
+      width: notice.message == nil ? 68 : 60, height: surface.bounds.height))
     icon.image = symbol
-    icon.symbolConfiguration = .init(pointSize: 32, weight: .semibold)
+    icon.symbolConfiguration = .init(pointSize: notice.message == nil ? 32 : 24, weight: .semibold)
     icon.contentTintColor = notice.color
     surface.addSubview(icon)
     let size = surface.frame.size
@@ -715,11 +744,10 @@ struct CaptureNotice {
     self.after = after
   }
 
-  func report(_ outcome: CaptureOutcome) {
+  func report(_ outcome: CaptureOutcome, message: String? = nil) {
     try? record(CaptureResult(outcome: outcome, timestamp: now()))
-    guard !outcome.isProblem else { return }
     do {
-      try show(CaptureNotice(outcome: outcome))
+      try show(CaptureNotice(outcome: outcome, message: message))
       after(outcome.duration, hide)
     } catch {
       // Feedback is best effort. Never propagate a display failure back to delivery.
@@ -1250,7 +1278,7 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   let board = NSPasteboard.general
   let target = PasteMode(rawValue: settings["target"] as? String ?? "current") ?? .copy
   var reason = DeliveryStage.snapshot
-  let outcome = try await routeDelivery(
+  try await routeDelivery(
     target, feedback: .shared,
     copy: {
       board.clearContents()
@@ -1269,21 +1297,6 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
     (attached ? DeliveryStage.attached : reason).record()
     if !attached && reason != .unconfirmed { captureFailure(reason, pinned) }
     return attached
-  }
-  switch outcome {
-  case .unconfirmed:
-    alert("Couldn’t verify the attachment", "Check the images in your draft before pasting again.")
-  case .clipboardChanged:
-    alert("Clipboard changed", "Something else was copied. The screenshot wasn’t attached.")
-  case .deliveryFailed:
-    let message =
-      !AXIsProcessTrusted() || !CGPreflightPostEventAccess()
-      ? "Allow Accessibility for automatic pasting. You can press ⌘V in your chat."
-      : reason.rawValue + " Press ⌘V in the chat you want to use."
-    let wasActive = orca?.isActive == true
-    alert("Screenshot copied to clipboard", message)
-    if wasActive { orca?.activate(options: []) }
-  default: break
   }
 }
 struct Trigger {
