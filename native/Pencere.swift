@@ -7,7 +7,7 @@ import ScreenCaptureKit
 
 let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
   "Library/Caches/local.pencere")
-let session = cache.appendingPathComponent("session")
+let session = ListenerSession(directory: cache)
 let orcaID = "com.stablyai.orca"
 let mode = CommandLine.arguments.dropFirst().first ?? "status"
 let wm = NSWorkspace.shared
@@ -20,10 +20,39 @@ func options() -> [String: Any] {
   }
   return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
 }
-func alive() -> Bool {
-  guard let s = try? String(contentsOf: session, encoding: .utf8), let pid = Int32(s), pid > 1
-  else { return false }
-  return kill(pid, 0) == 0
+// Keep the PID file compatible with older helpers, which stop when they lose it.
+// A live PID alone might belong to another build, a dev load or a recycled process.
+struct ListenerSession {
+  let directory: URL
+  var file: URL { directory.appendingPathComponent("session") }
+  var origin: URL { directory.appendingPathComponent("session-source") }
+  var owner: String? { try? String(contentsOf: file, encoding: .utf8) }
+  var mine: Bool { owner == String(getpid()) }
+
+  func claim(_ source: String, worker: pid_t) throws {
+    try "\(getpid())\n\(worker)\n\(source)".write(to: origin, atomically: true, encoding: .utf8)
+    try String(getpid()).write(to: file, atomically: true, encoding: .utf8)
+  }
+  func release() {
+    if mine { try? FileManager.default.removeItem(at: file) }
+  }
+  func current(_ source: String?, worker: pid_t = getppid()) -> Bool {
+    // A replacement worker can arrive before the previous child notices parent
+    // exit. A status probe from the CLI (no source) has no worker to match.
+    guard let owner, let pid = Int32(owner), pid > 1,
+      let path = Bundle.main.executableURL,
+      let record = try? String(contentsOf: origin, encoding: .utf8)
+        .split(separator: "\n", maxSplits: 2), record.count == 3, record[0] == owner,
+      source == nil || (record[1] == String(worker) && String(record[2]) == source),
+      FileManager.default.fileExists(atPath: String(record[2]))
+    else { return false }
+    var buffer = [CChar](repeating: 0, count: Int(4 * MAXPATHLEN))
+    guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+    // proc_pidpath reports /private/var even if Foundation kept a /var alias.
+    var actual = stat(), expected = stat()
+    return stat(buffer, &actual) == 0 && stat(path.path, &expected) == 0
+      && actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino
+  }
 }
 func ax(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
   var obj: CFTypeRef?
@@ -1081,9 +1110,11 @@ struct Trigger {
   var selection: ChatIdentity.Pinned?
   var item: NSStatusItem?
   let source = CommandLine.arguments.last!
+  // Orca keeps this plugin's worker alive while its status bar item is enabled.
+  let worker = getppid()
   func start() {
-    guard !alive(), orca != nil else { exit(0) }
-    do { try String(getpid()).write(to: session, atomically: true, encoding: .utf8) } catch {
+    guard worker > 1, !session.current(source), orca != nil, getppid() == worker else { exit(0) }
+    do { try session.claim(source, worker: worker) } catch {
       exit(1)
     }
     let bar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1103,24 +1134,21 @@ struct Trigger {
     }.tolerance = 0.008
   }
   @objc func stop() {
-    if (try? String(contentsOf: session, encoding: .utf8)) == String(getpid()) {
-      try? FileManager.default.removeItem(at: session)
-    }
+    session.release()
     exit(0)
+  }
+  var ownsShortcut: Bool {
+    getppid() == worker && session.mine && FileManager.default.fileExists(atPath: source)
+      && FileManager.default.isExecutableFile(atPath: CommandLine.arguments[0]) && orca != nil
   }
   func poll() {
     tick += 1
     if tick % 8 == 0 {
+      guard ownsShortcut else { stop(); return }
       let request = cache.appendingPathComponent("pick-request")
       if let token = try? String(contentsOf: request, encoding: .utf8) {
         try? FileManager.default.removeItem(at: request)
         if token == String(getpid()), !busy { pick() }
-      }
-      guard (try? String(contentsOf: session, encoding: .utf8)) == String(getpid()),
-        FileManager.default.fileExists(atPath: source), orca != nil
-      else {
-        stop()
-        return
       }
       if tick % 32 == 0 {
         if !busy { settings = options() }
@@ -1145,6 +1173,7 @@ struct Trigger {
     guard trigger.fire(flags, settings["shortcut"] as? String == "alternate"), !busy,
       let app = wm.frontmostApplication, app.processIdentifier != getpid()
     else { return }
+    guard ownsShortcut else { stop(); return }
     guard CGPreflightScreenCaptureAccess() else {
       if !CGRequestScreenCaptureAccess() {
         alert(
@@ -1274,8 +1303,9 @@ if mode == "unit" {
   exit(0)
 }
 if mode == "status" {
+  let source = CommandLine.arguments.dropFirst(2).first
   var info: [String: Any] = [
-    "running": alive(), "screen": CGPreflightScreenCaptureAccess(), "ax": AXIsProcessTrusted(),
+    "running": session.current(source), "screen": CGPreflightScreenCaptureAccess(), "ax": AXIsProcessTrusted(),
     "post": CGPreflightPostEventAccess(),
   ]
   if let t = ChatLayout.read()?.last { info["targetID"] = String(t.orcaSessionId.prefix(8)) }

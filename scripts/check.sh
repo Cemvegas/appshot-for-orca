@@ -3,3 +3,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash tests/run.sh --retry
+node --test tests/worker.test.mjs

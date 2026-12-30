@@ -134,3 +134,35 @@ func verifySessions() {
   )
 }
 verifySessions()
+
+func verifyListenerSession() throws {
+  let fs = FileManager.default
+  let root = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try fs.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? fs.removeItem(at: root) }
+  let listener = ListenerSession(directory: root)
+  let source = root.appendingPathComponent("Pencere.swift")
+  try Data().write(to: source)
+  // Simulate an old listener with just a PID, then a listener of this build.
+  try String(getpid()).write(to: listener.file, atomically: true, encoding: .utf8)
+  precondition(!listener.current(source.path))
+  try listener.claim(source.path, worker: getppid())
+  precondition(listener.mine && listener.current(source.path) && listener.current(nil))
+  precondition(!listener.current(source.path, worker: getpid()))
+  precondition(!listener.current("/other/plugin/Pencere.swift"))
+  try fs.removeItem(at: source)
+  precondition(!listener.current(source.path))
+  try Data().write(to: source)
+  try String(getppid()).write(to: listener.file, atomically: true, encoding: .utf8)
+  precondition(!listener.current(source.path))
+  try "\(getppid())\n\(getppid())\n\(source.path)".write(
+    to: listener.origin, atomically: true, encoding: .utf8)
+  precondition(!listener.current(source.path))
+  listener.release()
+  precondition(listener.owner == String(getppid()))
+  try listener.claim(source.path, worker: getppid())
+  listener.release()
+  precondition(listener.owner == nil)
+  print("PASS: listener requires the same executable and plugin source, and releases only its own PID")
+}
+try verifyListenerSession()
