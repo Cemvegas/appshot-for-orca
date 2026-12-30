@@ -176,10 +176,15 @@
   print("PASS: long and short replacements get their full duration and finish the previous notice")
 }
 
-@MainActor func testPeerFeedback() async {
-  let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  try! FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
-  defer { try? FileManager.default.removeItem(at: temp) }
+@MainActor func withTemporaryDirectory(_ run: (URL) async throws -> Void) async throws {
+  let fs = FileManager.default
+  let directory = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try fs.createDirectory(at: directory, withIntermediateDirectories: false)
+  defer { try? fs.removeItem(at: directory) }
+  try await run(directory)
+}
+
+@MainActor func testPeerFeedback(in temp: URL) async {
   let first = FeedbackDesktop(), next = FeedbackDesktop()
   let original = first.presenter(peer: FeedbackPeer(directory: temp, window: 101))
   let replacement = next.presenter(peer: FeedbackPeer(directory: temp, window: 102))
@@ -370,11 +375,8 @@
   print("PASS: a failed overlay preserves the result without repeating delivery")
 }
 
-@MainActor func testLastCapture() async throws {
+@MainActor func testLastCapture(in dir: URL) async throws {
   let fs = FileManager.default
-  let dir = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  try fs.createDirectory(at: dir, withIntermediateDirectories: false)
-  defer { try? fs.removeItem(at: dir) }
   var now = Date(timeIntervalSince1970: 1_760_000_000)
   let feedback = Feedback(
     record: { try $0.save(in: dir) }, show: { _ in }, hide: {}, now: { now },
@@ -448,27 +450,37 @@
 @MainActor func testDeliveryWarnings() async {
   let box = AXUIElementCreateApplication(10)
   let window = AXUIElementCreateApplication(12)
-  let cases: [(String, CaptureOutcome, String, Int)] = [
-    ("failed-paste", .deliveryFailed, "Couldn’t attach. Press ⌘V in the intended chat.", 1),
-    ("chat-changed", .deliveryFailed, "Couldn’t attach. Press ⌘V in the intended chat.", 0),
-    ("clipboard-changed", .clipboardChanged, "Clipboard changed. Capture the window again.", 0),
-    ("unconfirmed", .unconfirmed, "Check the draft before pasting again.", 1),
-    ("changed-after-paste", .unconfirmed, "Check the draft before pasting again.", 1),
+  struct Conditions {
+    var pastePosted = true
+    var sameChat = true
+    var clipboardChangesAtPaste: Int?
+    var accessibility = true
+  }
+  let cases: [(String, Conditions, CaptureOutcome, String, Int)] = [
+    ("failed-paste", Conditions(pastePosted: false), .deliveryFailed,
+      "Couldn’t attach. Press ⌘V in the intended chat.", 1),
+    ("chat-changed", Conditions(sameChat: false), .deliveryFailed,
+      "Couldn’t attach. Press ⌘V in the intended chat.", 0),
+    ("clipboard-changed", Conditions(clipboardChangesAtPaste: 0), .clipboardChanged,
+      "Clipboard changed. Capture the window again.", 0),
+    ("unconfirmed", Conditions(), .unconfirmed, "Check the draft before pasting again.", 1),
+    ("changed-after-paste", Conditions(clipboardChangesAtPaste: 1, accessibility: false), .unconfirmed,
+      "Check the draft before pasting again.", 1),
   ]
-  for (name, expected, message, attempts) in cases {
+  for (name, input, expected, message, attempts) in cases {
     let desktop = FeedbackDesktop()
     var pastes = 0
     func unchanged(_ change: Int) -> Bool {
-      change == 7 && name != "clipboard-changed" && !(name == "changed-after-paste" && pastes > 0)
+      change == 7 && pastes < (input.clipboardChangesAtPaste ?? .max)
     }
     await routeDelivery(.current, feedback: desktop.presenter(), copy: { 7 },
-      unchanged: unchanged, hasAccessibility: { name != "changed-after-paste" }
+      unchanged: unchanged, hasAccessibility: { input.accessibility }
     ) { change in
       let ui = PasteUI(
         active: { true }, unchanged: { unchanged(change) }, released: { true }, window: { window },
         find: { box }, focusedField: { box }, requestFocus: { _ in }, isEmpty: { _ in true },
-        openTab: { false }, sendPaste: { pastes += 1; return name != "failed-paste" },
-        sessionValid: { name != "chat-changed" }, newSession: { false }, images: { _ in 0 },
+        openTab: { false }, sendPaste: { pastes += 1; return input.pastePosted },
+        sessionValid: { input.sameChat }, newSession: { false }, images: { _ in 0 },
         now: { desktop.now },
         sleep: { desktop.advance(to: desktop.now + Double($0) / 1000) })
       return await routePaste(.current, ui)
@@ -668,10 +680,7 @@
   print("PASS: standalone picker failure exits immediately when muted and after four seconds otherwise")
 }
 
-@MainActor func testPickerRetry() async throws {
-  let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
-  defer { try? FileManager.default.removeItem(at: temp) }
+@MainActor func testPickerRetry(in temp: URL) async {
   let desktop = FeedbackDesktop()
   let feedback = desktop.presenter(peer: FeedbackPeer(directory: temp, window: 501))
   let retry = desktop.presenter(peer: FeedbackPeer(directory: temp, window: 502))
@@ -702,18 +711,18 @@
 }
 
 Task { @MainActor in
-  try! await testPickerRetry()
+  try! await withTemporaryDirectory(testPickerRetry)
   await testCaptureEntries()
   await testPickerStartFailure()
   await testDisplayFeedback()
-  await testPeerFeedback()
+  try! await withTemporaryDirectory(testPeerFeedback)
   testCaptureFailures()
   await testDeniedAccessibility()
   testNotificationModes()
   await testClipboardReplacement()
   await testStalePasteAdvice()
   await testDeliveryWarnings()
-  try! await testLastCapture()
+  try! await withTemporaryDirectory(testLastCapture)
   await testSuccessFeedback()
   exit(await testRouting() == 0 ? 0 : 1)
 }
