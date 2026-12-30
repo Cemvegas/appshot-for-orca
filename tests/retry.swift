@@ -90,5 +90,121 @@
   }
   return failures
 }
-Task { @MainActor in exit(await testRouting() == 0 ? 0 : 1) }
+
+@MainActor final class FeedbackDesktop {
+  var now = 0.0
+  var results = [CaptureResult]()
+  var visible: CaptureNotice?
+  private var pending = [(TimeInterval, () -> Void)]()
+
+  func advance(to time: TimeInterval) {
+    now = time
+    while let i = pending.firstIndex(where: { $0.0 <= now }) {
+      pending.remove(at: i).1()
+    }
+  }
+
+  func presenter() -> Feedback {
+    Feedback(
+      record: { self.results.append($0) },
+      show: { self.visible = $0 }, hide: { self.visible = nil },
+      now: { Date(timeIntervalSince1970: self.now) },
+      after: { self.pending.append((self.now + $0, $1)) })
+  }
+}
+
+@MainActor func testSuccessFeedback() async {
+  let desktop = FeedbackDesktop()
+  let feedback = desktop.presenter()
+  let box = AXUIElementCreateApplication(10)
+  let window = AXUIElementCreateApplication(12)
+  var pastes = 0
+  let ui = PasteUI(
+    active: { true }, unchanged: { true }, released: { true }, window: { window },
+    find: { box }, focusedField: { box }, requestFocus: { _ in }, isEmpty: { _ in true },
+    openTab: { false }, sendPaste: { pastes += 1; return true }, sessionValid: { true },
+    newSession: { false }, images: { _ in desktop.now >= 0.16 ? pastes : 0 },
+    now: { desktop.now }, sleep: { ms in
+      precondition(desktop.visible == nil && desktop.results.isEmpty)
+      desktop.advance(to: desktop.now + Double(ms) / 1000)
+    })
+  await routeDelivery(.current, feedback: feedback, copy: { 1 }, unchanged: { _ in true }) {
+    _, unconfirmed in
+    var draft = ui
+    draft.unconfirmed = unconfirmed
+    return await routePaste(.current, draft)
+  }
+  precondition(pastes == 1 && desktop.results.count == 1)
+  precondition(desktop.results[0].outcome == .attached)
+  precondition(desktop.results[0].timestamp == Date(timeIntervalSince1970: 0.16))
+  precondition(desktop.visible?.symbol == "checkmark.circle.fill" && desktop.visible?.color == .systemGreen)
+  desktop.advance(to: 1.159)
+  precondition(desktop.visible != nil)
+  desktop.advance(to: 1.16)
+  precondition(desktop.visible == nil)
+  print("PASS: green check for one second only after draft confirmation")
+
+  let clipboard = FeedbackDesktop()
+  var copies = 0
+  await routeDelivery(.copy, feedback: clipboard.presenter(), copy: {
+    copies += 1
+    return 2
+  }, unchanged: { _ in true }) { _, _ in
+    preconditionFailure("Clipboard only must never attempt delivery to Orca")
+  }
+  precondition(copies == 1 && clipboard.results.map(\.outcome) == [.copied])
+  precondition(clipboard.visible?.symbol == "doc.on.clipboard.fill" && clipboard.visible?.color == .systemBlue)
+  clipboard.advance(to: 1.499)
+  precondition(clipboard.visible != nil)
+  clipboard.advance(to: 1.5)
+  precondition(clipboard.visible == nil)
+  print("PASS: Clipboard only shows a blue clipboard for 1.5 seconds and skips Orca")
+
+  let noCopy = FeedbackDesktop()
+  do {
+    try await routeDelivery(.copy, feedback: noCopy.presenter(),
+      copy: { throw Failure("Clipboard unavailable") }, unchanged: { _ in true }
+    ) { _, _ in preconditionFailure("No image to paste") }
+  } catch {}
+  precondition(noCopy.visible?.outcome != .copied && !noCopy.results.contains { $0.outcome == .copied })
+
+  for outcome in [CaptureOutcome.deliveryFailed, .unconfirmed, .clipboardChanged] {
+    let failed = FeedbackDesktop()
+    await routeDelivery(.current, feedback: failed.presenter(), copy: { 3 },
+      unchanged: { _ in outcome != .clipboardChanged }
+    ) { _, unconfirmed in
+      if outcome == .unconfirmed { unconfirmed() }
+      return false
+    }
+    precondition(failed.results.map(\.outcome) == [outcome])
+    precondition(failed.visible?.outcome != .attached && failed.visible?.outcome != .copied)
+  }
+  precondition(!CaptureOutcome.attached.isProblem && !CaptureOutcome.copied.isProblem)
+  for problem in [CaptureOutcome.deliveryFailed, .unconfirmed, .clipboardChanged, .operationFailed, .permissionRequired] {
+    precondition(problem.isProblem)
+    precondition(problem.duration == (problem == .permissionRequired ? 6 : 4))
+  }
+  print("PASS: failed and uncertain deliveries never signal success")
+
+  var retained: CaptureResult?
+  let unavailable = Feedback(
+    record: { retained = $0 },
+    show: { _ in throw Failure("No display") }, hide: {})
+  copies = 0
+  pastes = 0
+  let outcome = await routeDelivery(.current, feedback: unavailable, copy: {
+    copies += 1
+    return 4
+  }, unchanged: { _ in true }) { _, _ in
+    pastes += 1
+    return true
+  }
+  precondition(copies == 1 && pastes == 1 && outcome == .attached && retained?.outcome == outcome)
+  print("PASS: a failed overlay preserves the result without repeating delivery")
+}
+
+Task { @MainActor in
+  await testSuccessFeedback()
+  exit(await testRouting() == 0 ? 0 : 1)
+}
 RunLoop.main.run()

@@ -607,6 +607,147 @@ enum DeliveryStage: String {
       to: cache.appendingPathComponent("last-result"), atomically: true, encoding: .utf8)
   }
 }
+
+enum CaptureOutcome: String, CaseIterable {
+  case attached, copied, deliveryFailed, unconfirmed, clipboardChanged, operationFailed, permissionRequired
+
+  var isProblem: Bool { self != .attached && self != .copied }
+  var duration: TimeInterval {
+    switch self {
+    case .attached: return 1
+    case .copied: return 1.5
+    case .deliveryFailed, .unconfirmed, .clipboardChanged, .operationFailed: return 4
+    case .permissionRequired: return 6
+    }
+  }
+}
+
+struct CaptureResult {
+  let outcome: CaptureOutcome
+  let timestamp: Date
+}
+
+struct CaptureNotice {
+  let outcome: CaptureOutcome
+  var symbol: String {
+    switch outcome {
+    case .attached: return "checkmark.circle.fill"
+    case .copied: return "doc.on.clipboard.fill"
+    default: return "exclamationmark.triangle.fill"
+    }
+  }
+  var color: NSColor {
+    switch outcome {
+    case .attached: return .systemGreen
+    case .copied: return .systemBlue
+    default: return .systemOrange
+    }
+  }
+}
+
+@MainActor private final class FeedbackPanel: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+
+  init() {
+    super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered, defer: true)
+    isOpaque = false
+    backgroundColor = .clear
+    hasShadow = true
+    ignoresMouseEvents = true
+    hidesOnDeactivate = false
+    level = .statusBar
+    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    animationBehavior = .none
+  }
+
+  func show(_ notice: CaptureNotice) throws {
+    guard let frame = NSScreen.main?.visibleFrame,
+      let symbol = NSImage(systemSymbolName: notice.symbol,
+        accessibilityDescription: notice.outcome == .attached ? "Screenshot attached" : "Screenshot copied")
+    else { throw Failure("Feedback unavailable.") }
+
+    let surface = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 68, height: 60))
+    surface.material = .popover
+    surface.blendingMode = .behindWindow
+    surface.state = .active
+    surface.wantsLayer = true
+    surface.layer?.cornerRadius = 18
+    surface.layer?.masksToBounds = true
+    let icon = NSImageView(frame: surface.bounds)
+    icon.image = symbol
+    icon.symbolConfiguration = .init(pointSize: 32, weight: .semibold)
+    icon.contentTintColor = notice.color
+    surface.addSubview(icon)
+    let size = surface.frame.size
+    setFrame(NSRect(x: round(frame.midX - size.width / 2), y: frame.minY + 20,
+      width: size.width, height: size.height), display: false)
+    contentView = surface
+    orderFrontRegardless()
+  }
+}
+
+@MainActor final class Feedback {
+  static let shared: Feedback = {
+    let panel = FeedbackPanel()
+    return Feedback(show: panel.show, hide: { panel.orderOut(nil) })
+  }()
+
+  private let record: (CaptureResult) throws -> Void
+  private let show: (CaptureNotice) throws -> Void
+  private let hide: () -> Void
+  private let now: () -> Date
+  private let after: (TimeInterval, @escaping () -> Void) -> Void
+
+  init(
+    record: @escaping (CaptureResult) throws -> Void = { _ in },
+    show: @escaping (CaptureNotice) throws -> Void, hide: @escaping () -> Void,
+    now: @escaping () -> Date = Date.init,
+    after: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, dismiss in
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { dismiss() }
+    }
+  ) {
+    self.record = record
+    self.show = show
+    self.hide = hide
+    self.now = now
+    self.after = after
+  }
+
+  func report(_ outcome: CaptureOutcome) {
+    try? record(CaptureResult(outcome: outcome, timestamp: now()))
+    guard !outcome.isProblem else { return }
+    do {
+      try show(CaptureNotice(outcome: outcome))
+      after(outcome.duration, hide)
+    } catch {
+      // Feedback is best effort. Never propagate a display failure back to delivery.
+    }
+  }
+}
+
+@discardableResult @MainActor func routeDelivery(
+  _ target: PasteMode, feedback: Feedback,
+  copy: () throws -> Int, unchanged: (Int) -> Bool,
+  attach: (Int, @escaping () -> Void) async -> Bool
+) async rethrows -> CaptureOutcome {
+  let change = try copy()
+  var uncertain = false
+  let outcome: CaptureOutcome
+  if target == .copy {
+    outcome = .copied
+  } else if await attach(change, { uncertain = true }) {
+    outcome = .attached
+  } else if uncertain {
+    outcome = .unconfirmed
+  } else {
+    outcome = unchanged(change) ? .deliveryFailed : .clipboardChanged
+  }
+  feedback.report(outcome)
+  return outcome
+}
+
 @MainActor func restoreSession(
   _ anchor: ChatIdentity.Anchor, _ root: AXUIElement, _ valid: () -> Bool
 ) async -> Bool {
@@ -1107,29 +1248,34 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   guard let data = NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
   else { throw Failure("Couldn’t create the PNG.") }
   let board = NSPasteboard.general
-  board.clearContents()
-  guard board.setData(data, forType: .png) else { throw Failure("Couldn’t copy the screenshot to the clipboard.") }
   let target = PasteMode(rawValue: settings["target"] as? String ?? "current") ?? .copy
-  let change = board.changeCount
-  var uncertain = false
   var reason = DeliveryStage.snapshot
-  let sent = await paste(
-    target, change, pinned, stage: { reason = $0 }, unconfirmed: { uncertain = true })
-  if target != .copy {
-    (sent ? DeliveryStage.attached : uncertain ? .unconfirmed : reason).record()
+  let outcome = try await routeDelivery(
+    target, feedback: .shared,
+    copy: {
+      board.clearContents()
+      guard board.setData(data, forType: .png) else {
+        throw Failure("Couldn’t copy the screenshot to the clipboard.")
+      }
+      return board.changeCount
+    }, unchanged: { board.changeCount == $0 }
+  ) { change, unconfirmed in
+    let attached = await paste(
+      target, change, pinned, stage: { reason = $0 },
+      unconfirmed: {
+        reason = .unconfirmed
+        unconfirmed()
+      })
+    (attached ? DeliveryStage.attached : reason).record()
+    if !attached && reason != .unconfirmed { captureFailure(reason, pinned) }
+    return attached
   }
-  if !sent && !uncertain {
-    captureFailure(reason, pinned)
-  }
-  if uncertain {
+  switch outcome {
+  case .unconfirmed:
     alert("Couldn’t verify the attachment", "Check the images in your draft before pasting again.")
-    return
-  }
-  if !sent && target != .copy {
-    if board.changeCount != change {
-      alert("Clipboard changed", "Something else was copied. The screenshot wasn’t attached.")
-      return
-    }
+  case .clipboardChanged:
+    alert("Clipboard changed", "Something else was copied. The screenshot wasn’t attached.")
+  case .deliveryFailed:
     let message =
       !AXIsProcessTrusted() || !CGPreflightPostEventAccess()
       ? "Allow Accessibility for automatic pasting. You can press ⌘V in your chat."
@@ -1137,6 +1283,7 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
     let wasActive = orca?.isActive == true
     alert("Screenshot copied to clipboard", message)
     if wasActive { orca?.activate(options: []) }
+  default: break
   }
 }
 struct Trigger {
