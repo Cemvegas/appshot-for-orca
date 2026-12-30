@@ -138,6 +138,7 @@
   precondition(desktop.results[0].outcome == .attached)
   precondition(desktop.results[0].timestamp == Date(timeIntervalSince1970: 0.16))
   precondition(desktop.visible?.symbol == "checkmark.circle.fill" && desktop.visible?.color == .systemGreen)
+  precondition(desktop.visible?.message == nil)
   desktop.advance(to: 1.159)
   precondition(desktop.visible != nil)
   desktop.advance(to: 1.16)
@@ -236,7 +237,48 @@
   print("PASS: a failed save cannot retry or promote an unconfirmed delivery")
 }
 
+@MainActor func testDeliveryWarnings() async {
+  let box = AXUIElementCreateApplication(10)
+  let window = AXUIElementCreateApplication(12)
+  let cases: [(String, CaptureOutcome, String, Int)] = [
+    ("failed-paste", .deliveryFailed, "Couldn’t attach. Press ⌘V in the intended chat.", 1),
+    ("chat-changed", .deliveryFailed, "Couldn’t attach. Press ⌘V in the intended chat.", 0),
+    ("clipboard-changed", .clipboardChanged, "Clipboard changed. Capture the window again.", 0),
+    ("unconfirmed", .unconfirmed, "Check the draft before pasting again.", 1),
+    ("changed-after-paste", .unconfirmed, "Check the draft before pasting again.", 1),
+  ]
+  for (name, expected, message, attempts) in cases {
+    let desktop = FeedbackDesktop()
+    var pastes = 0
+    func unchanged(_ change: Int) -> Bool {
+      change == 7 && name != "clipboard-changed" && !(name == "changed-after-paste" && pastes > 0)
+    }
+    await routeDelivery(.current, feedback: desktop.presenter(), copy: { 7 },
+      unchanged: unchanged
+    ) { change, unconfirmed in
+      let ui = PasteUI(
+        active: { true }, unchanged: { unchanged(change) }, released: { true }, window: { window },
+        find: { box }, focusedField: { box }, requestFocus: { _ in }, isEmpty: { _ in true },
+        openTab: { false }, sendPaste: { pastes += 1; return name != "failed-paste" },
+        sessionValid: { name != "chat-changed" }, newSession: { false }, images: { _ in 0 },
+        unconfirmed: unconfirmed, now: { desktop.now },
+        sleep: { desktop.advance(to: desktop.now + Double($0) / 1000) })
+      return await routePaste(.current, ui)
+    }
+    precondition(pastes == attempts && desktop.results.map(\.outcome) == [expected], name)
+    precondition(desktop.visible?.symbol == "exclamationmark.triangle.fill", name)
+    precondition(desktop.visible?.outcome == expected && expected.isProblem, name)
+    let reported = desktop.now
+    desktop.advance(to: reported + 3.999)
+    precondition(desktop.visible?.message == message, name)
+    desktop.advance(to: reported + 4)
+    precondition(desktop.visible == nil, name)
+    print("PASS:", name, "shows one four-second warning:", message)
+  }
+}
+
 Task { @MainActor in
+  await testDeliveryWarnings()
   try! await testLastCapture()
   await testSuccessFeedback()
   exit(await testRouting() == 0 ? 0 : 1)
