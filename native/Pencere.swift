@@ -819,6 +819,16 @@ struct CaptureNotice {
     guard notify_get_state(token, &id) == NOTIFY_STATUS_OK, id > 0 else { return nil }
     return Int(exactly: id)
   }
+  // Order the atomic result write and the presentation request together. Never
+  // hold this lock while waiting for another panel or for the system picker.
+  func publish(_ write: () -> Void, showing: Bool) -> Bool {
+    let publication = lock("publication.lock")
+    if publication < 0 && errno == EWOULDBLOCK { return false }
+    defer { if publication >= 0 { close(publication) } }
+    write()
+    if showing { request() }
+    return true
+  }
   func request() {
     guard window > 0 else { return }
     notify_set_state(token, UInt64(window))
@@ -883,6 +893,18 @@ struct CaptureNotice {
   }
 }
 
+enum NotificationMode: String {
+  case all, errors, off
+
+  func allows(_ outcome: CaptureOutcome) -> Bool {
+    switch self {
+    case .all: return true
+    case .errors: return outcome.isProblem
+    case .off: return false
+    }
+  }
+}
+
 @MainActor final class Feedback {
   static let shared: Feedback = {
     let panel = FeedbackPanel()
@@ -893,7 +915,7 @@ struct CaptureNotice {
   }()
 
   private let record: (CaptureResult) throws -> Void
-  private let notifications: () -> String?
+  private let notifications: () -> NotificationMode
   private let show: (CaptureNotice) throws -> Void
   private let hide: () -> Void
   private let peer: FeedbackPeer?
@@ -912,7 +934,7 @@ struct CaptureNotice {
     }
   ) {
     self.record = record
-    self.notifications = notifications
+    self.notifications = { notifications().flatMap(NotificationMode.init(rawValue:)) ?? .all }
     self.show = show
     self.hide = hide
     self.screens = screens
@@ -942,11 +964,12 @@ struct CaptureNotice {
     return best
   }
 
+  private var pendingPublication: UUID?
   private var active: UUID?
   private var onDismiss: (() -> Void)?
 
   func whenDismissed(_ completion: @escaping () -> Void) {
-    guard active != nil else { completion(); return }
+    guard active != nil || pendingPublication != nil else { completion(); return }
     onDismiss = completion
   }
 
@@ -956,6 +979,11 @@ struct CaptureNotice {
     peer?.resume = nil
     hide()
     peer?.release()
+    finishIfIdle()
+  }
+
+  private func finishIfIdle() {
+    guard active == nil && pendingPublication == nil else { return }
     let completion = onDismiss
     onDismiss = nil
     completion?()
@@ -972,26 +1000,41 @@ struct CaptureNotice {
   func report(_ outcome: CaptureOutcome, message: String? = nil, display: CGDirectDisplayID? = nil,
     advice: PasteAdvice? = nil
   ) {
-    try? record(CaptureResult(outcome: outcome, timestamp: now()))
-    present(outcome, message: message, display: display, advice: advice)
+    let result = CaptureResult(outcome: outcome, timestamp: now())
+    func write() { try? record(result) }
+    let showing = notifications().allows(outcome)
+    let id = UUID()
+    pendingPublication = id
+    func commit(_ retries: Int) {
+      guard pendingPublication == id else { return }
+      if let peer {
+        if !peer.publish(write, showing: showing) {
+          if retries > 0 { after(0.02) { commit(retries - 1) }; return }
+          pendingPublication = nil
+          finishIfIdle()
+          return
+        }
+      } else { write() }
+      pendingPublication = nil
+      guard showing else { finishIfIdle(); return }
+      present(outcome, message: message, display: display, advice: advice)
+    }
+    commit(100)
   }
 
   func shortcutDisableFailed() {
-    present(.operationFailed, message: "Couldn’t disable the shortcut. Try again in the AppShot panel.")
+    guard notifications().allows(.operationFailed) else { return }
+    peer?.request()
+    present(.operationFailed, message: "Couldn’t disable the shortcut. Try again in the AppShot panel.",
+      display: nil, advice: nil)
   }
 
-  private func present(_ outcome: CaptureOutcome, message: String?, display: CGDirectDisplayID? = nil,
-    advice: PasteAdvice? = nil
+  private func present(_ outcome: CaptureOutcome, message: String?, display: CGDirectDisplayID?,
+    advice: PasteAdvice?
   ) {
-    switch notifications() {
-    case "off": return
-    case "errors" where !outcome.isProblem: return
-    default: break
-    }
     dismiss()
     let id = UUID()
     active = id
-    peer?.request()
     func showWhenReady(waited: TimeInterval = 0) {
       guard active == id else { return }
       if let peer {

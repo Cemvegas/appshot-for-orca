@@ -251,6 +251,22 @@
   late.advance(to: 25)
   precondition(late.visible == nil)
   print("PASS: the picker excludes retiring panels and a new helper waits until selection ends")
+
+  var latest: CaptureOutcome?
+  let newer = Feedback(record: { latest = $0.outcome }, show: { late.visible = $0 },
+    hide: { late.visible = nil }, peer: FeedbackPeer(directory: temp, window: 105))
+  let older = Feedback(record: {
+    latest = $0.outcome
+    // A second helper finishes between the atomic write and presentation.
+    newer.report(.copied)
+  }, show: { first.visible = $0 }, hide: { first.visible = nil },
+    peer: FeedbackPeer(directory: temp, window: 106))
+  older.report(.attached)
+  await pause(50) // Allow queued ownership changes to reach both helpers.
+  for _ in 0..<100 where latest != .copied || first.visible != nil || late.visible == nil { await pause(5) }
+  precondition(latest == .copied && first.visible == nil && late.visible?.outcome == latest,
+    "Concurrent capture publication must leave Last capture and the visible result in agreement")
+  print("PASS: overlapping capture publication keeps Last capture and the newest notice in agreement")
 }
 
 @MainActor func testSuccessFeedback() async {
