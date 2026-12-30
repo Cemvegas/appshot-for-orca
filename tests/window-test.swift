@@ -54,7 +54,7 @@
   guard let id = windowID(getpid()), id == CGWindowID(window.windowNumber), testApp.isActive else {
     throw Failure("Ön pencere seçilemedi.")
   }
-  let filter = try await frontFilter(getpid(), id)
+  let filter = try await frontFilter(getpid(), id).filter
   let img = try await screenshot(filter)
   let data = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])!
   let pb = NSPasteboard.withUniqueName()

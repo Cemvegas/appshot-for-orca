@@ -96,6 +96,7 @@
   var results = [CaptureResult]()
   var notifications: String?
   var visible: CaptureNotice?
+  var screens = [FeedbackScreen]()
   private var pending = [(TimeInterval, () -> Void)]()
 
   func advance(to time: TimeInterval) {
@@ -105,14 +106,112 @@
     }
   }
 
-  func presenter() -> Feedback {
+  func presenter(peer: FeedbackPeer? = nil) -> Feedback {
     Feedback(
       record: { self.results.append($0) },
       notifications: { self.notifications },
       show: { self.visible = $0 }, hide: { self.visible = nil },
+      screens: { self.screens }, peer: peer,
       now: { Date(timeIntervalSince1970: self.now) },
       after: { self.pending.append((self.now + $0, $1)) })
   }
+}
+
+@MainActor func testDisplayFeedback() async {
+  let desktop = FeedbackDesktop()
+  let feedback = desktop.presenter()
+  let primary = FeedbackScreen(id: 1, bounds: CGRect(x: 0, y: 0, width: 1200, height: 900),
+    visible: CGRect(x: 0, y: 80, width: 1200, height: 790))
+  let left = FeedbackScreen(id: 2, bounds: CGRect(x: -900, y: 0, width: 900, height: 900),
+    visible: CGRect(x: -900, y: 0, width: 900, height: 870))
+  let above = FeedbackScreen(id: 3, bounds: CGRect(x: 0, y: -800, width: 900, height: 800),
+    visible: CGRect(x: 0, y: 940, width: 900, height: 730))
+  desktop.screens = [primary, left, above]
+  let source = feedback.sourceDisplay(for: CGRect(x: 20, y: -350, width: 400, height: 400))
+  await routeDelivery(.current, feedback: feedback, display: source,
+    copy: { 1 }, unchanged: { _ in true }) { _, _ in true }
+  precondition(desktop.visible?.placement(for: CGSize(width: 68, height: 60)) ==
+    CGRect(x: 416, y: 960, width: 68, height: 60))
+  print("PASS: attachment feedback stays above the source display's Dock after delivery")
+
+  await routeDelivery(.copy, feedback: feedback, display: source,
+    copy: { throw Failure("Unavailable") }, unchanged: { _ in false }) { _, _ in
+    preconditionFailure("No copy to attach")
+  }
+  precondition(desktop.visible?.outcome == .operationFailed && desktop.visible?.visibleFrame == above.visible)
+  print("PASS: clipboard errors remain on the capture display")
+  feedback.reportFailure(CaptureProblem.png, display: source)
+  precondition(desktop.visible?.message == CaptureProblem.png.rawValue && desktop.visible?.visibleFrame == above.visible)
+  print("PASS: a capture failure uses the same display when the window is known")
+
+  let other = feedback.sourceDisplay(for: CGRect(x: -120, y: 0, width: 150, height: 100))
+  feedback.report(.copied, display: other)
+  precondition(desktop.visible?.visibleFrame == left.visible)
+  desktop.screens = [primary, above]
+  feedback.report(.copied, display: other)
+  precondition(desktop.visible?.visibleFrame == primary.visible)
+  feedback.report(.copied, display: feedback.sourceDisplay(for: .zero))
+  precondition(desktop.visible?.visibleFrame == primary.visible)
+  print("PASS: disconnected and unknown capture displays fall back to the primary screen")
+
+  desktop.advance(to: 2)
+  feedback.report(.attached, display: primary.id)
+  desktop.advance(to: 2.5)
+  feedback.report(.permissionRequired, display: above.id)
+  desktop.advance(to: 8.499)
+  precondition(desktop.visible?.outcome == .permissionRequired && desktop.visible?.visibleFrame == above.visible)
+  desktop.advance(to: 8.5)
+  precondition(desktop.visible == nil)
+  feedback.report(.permissionRequired)
+  var firstDone = false, latestDone = false
+  feedback.whenDismissed { firstDone = true }
+  desktop.advance(to: 14)
+  precondition(!firstDone)
+  feedback.report(.attached)
+  feedback.whenDismissed { latestDone = true }
+  desktop.advance(to: 14.999)
+  precondition(firstDone && !latestDone && desktop.visible?.outcome == .attached)
+  desktop.advance(to: 15)
+  precondition(latestDone && desktop.visible == nil)
+  print("PASS: long and short replacements get their full duration and finish the previous notice")
+}
+
+@MainActor func testPeerFeedback() async {
+  let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try! FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: temp) }
+  let first = FeedbackDesktop(), next = FeedbackDesktop()
+  let original = first.presenter(peer: FeedbackPeer(directory: temp, window: 101))
+  let replacement = next.presenter(peer: FeedbackPeer(directory: temp, window: 102))
+  original.report(.permissionRequired)
+  precondition(first.visible?.outcome == .permissionRequired)
+  let picker = replacement.beginPicker()
+  precondition(picker?.allowedPickerModes == .singleWindow && picker?.excludedWindowIDs.contains(101) == true)
+  precondition(original.beginPicker() == nil)
+  var finished = false
+  original.whenDismissed { finished = true }
+  first.notifications = "errors"
+  original.report(.copied)
+  next.notifications = "errors"
+  replacement.report(.attached)
+  precondition(!finished && first.visible?.outcome == .permissionRequired && next.visible == nil)
+  precondition(replacement.excludedWindows.contains(101))
+  print("PASS: filtered successes leave an existing warning visible across helpers")
+  next.notifications = "all"
+  replacement.report(.attached)
+  for _ in 0..<100 where !finished { await pause(5) }
+  precondition(finished && first.visible == nil)
+  next.advance(to: 0.1)
+  replacement.endPicker()
+  precondition(next.visible?.outcome == .attached)
+  precondition(original.beginPicker()?.excludedWindowIDs.contains(102) == true)
+  original.endPicker()
+  first.advance(to: 6)
+  next.advance(to: 1.099)
+  precondition(next.visible?.outcome == .attached)
+  next.advance(to: 1.1)
+  precondition(next.visible == nil)
+  print("PASS: a second picker excludes the first panel and replaces it before showing its own")
 }
 
 @MainActor func testSuccessFeedback() async {
@@ -383,6 +482,8 @@
 }
 
 Task { @MainActor in
+  await testDisplayFeedback()
+  await testPeerFeedback()
   testCaptureFailures()
   await testDeniedAccessibility()
   testNotificationModes()
