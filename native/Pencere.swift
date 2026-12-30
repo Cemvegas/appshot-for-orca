@@ -1554,10 +1554,10 @@ struct Trigger {
     return true
   }
 }
-@MainActor final class Listener: NSObject, SCContentSharingPickerObserver {
+@MainActor final class Listener: NSObject {
   // Ignore a chord already held when the worker starts or recovers.
   var trigger = Trigger(locked: true), busy = false, settings = options(), tick = 0
-  var selection: ChatIdentity.Pinned?
+  var pickerSession: PickerSession?
   var item: NSStatusItem?
   let source = CommandLine.arguments.last!
   // Orca keeps this plugin's worker alive while its status bar item is enabled.
@@ -1672,48 +1672,87 @@ struct Trigger {
   }
   @objc func pick() {
     guard !busy else { return }
-    guard let config = Feedback.shared.beginPicker() else {
+    settings = options()
+    guard let picker = PickerSession(
+      feedback: .shared, settings: settings, capture: { ChatIdentity.capture() },
+      standalone: mode == "pick", terminate: { exit(0) }, finished: { [weak self] in
+        self?.pickerSession = nil
+        self?.busy = false
+      })
+    else {
       if mode == "pick" { exit(0) }
       return
     }
     busy = true
-    settings = options()
-    selection = ChatIdentity.capture()
+    pickerSession = picker
+    picker.present()
+  }
+}
+
+@MainActor final class PickerSession: NSObject, SCContentSharingPickerObserver {
+  private let feedback: Feedback
+  private let configuration: SCContentSharingPickerConfiguration
+  private let settings: [String: Any]
+  private let pinned: ChatIdentity.Pinned?
+  private let standaloneExit: (() -> Void)?
+  private let finished: () -> Void
+  private var picker: SCContentSharingPicker?
+  private var resolved = false
+
+  init?(feedback: Feedback, settings: [String: Any], capture: () -> ChatIdentity.Pinned?,
+    standalone: Bool, terminate: @escaping () -> Void, finished: @escaping () -> Void = {}
+  ) {
+    guard let configuration = feedback.beginPicker() else { return nil }
+    self.feedback = feedback
+    self.configuration = configuration
+    self.settings = settings
+    pinned = capture()
+    standaloneExit = standalone ? terminate : nil
+    self.finished = finished
+  }
+
+  func present() {
     let picker = SCContentSharingPicker.shared
-    picker.defaultConfiguration = config
+    self.picker = picker
+    picker.defaultConfiguration = configuration
     picker.add(self)
     picker.isActive = true
     picker.present(using: .window)
   }
-  func finish() {
-    let picker = SCContentSharingPicker.shared
-    picker.remove(self)
-    picker.isActive = false
-    Feedback.shared.endPicker()
-    busy = false
-    if mode == "pick" { exit(0) }
+
+  func complete(_ delivery: (ChatIdentity.Pinned?) async -> Void = { _ in }) async {
+    // The system may already have queued more events for this presentation.
+    guard !resolved else { return }
+    resolved = true
+    picker?.remove(self)
+    picker?.isActive = false
+    await delivery(pinned)
+    feedback.endPicker()
+    finished()
+    if let standaloneExit { feedback.whenDismissed(standaloneExit) }
   }
+
   nonisolated func contentSharingPicker(
     _ picker: SCContentSharingPicker, didCancelFor stream: SCStream?
   ) {
-    Task { @MainActor in self.finish() }
+    Task { @MainActor in await self.complete() }
   }
   nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
     Task { @MainActor in
-      Feedback.shared.reportFailure(error, fallback: .picker)
-      self.finish()
+      await self.complete { _ in self.feedback.reportFailure(error, fallback: .picker) }
     }
   }
   nonisolated func contentSharingPicker(
     _ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?
   ) {
     Task { @MainActor in
-      var display: CGDirectDisplayID?
-      do {
-        let image = try await pickedWindow(filter, display: &display)
-        try await deliver(image, nil, self.settings, pinned: self.selection, display: display)
-      } catch { Feedback.shared.reportFailure(error, display: display) }
-      self.finish()
+      await self.complete { pinned in
+        var display: CGDirectDisplayID?
+        do {
+          let image = try await pickedWindow(filter, display: &display)
+          try await deliver(image, nil, self.settings, pinned: pinned, display: display)
+        } catch { self.feedback.reportFailure(error, display: display) }
+      }
     }
   }
 }

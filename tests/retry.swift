@@ -481,7 +481,98 @@
   print("PASS: screen access denial names the permission for six seconds without suggesting paste")
 }
 
+@MainActor func testPickerDelivery() async {
+  let cases: [(CaptureOutcome, TimeInterval)] = [
+    (.attached, 1), (.copied, 1.5), (.deliveryFailed, 4), (.unconfirmed, 4),
+    (.clipboardChanged, 4), (.operationFailed, 4), (.permissionRequired, 6),
+  ]
+  for standalone in [true, false] {
+    for (outcome, duration) in cases {
+      let desktop = FeedbackDesktop()
+      let feedback = desktop.presenter()
+      var exited = false
+      let picker = PickerSession(feedback: feedback, settings: [:], capture: { nil },
+        standalone: standalone, terminate: { exited = true })!
+      await picker.complete { _ in
+        await routeDelivery(outcome == .copied ? .copy : .current, feedback: feedback, copy: {
+          if outcome == .operationFailed { throw Failure("Copy failed") }
+          return 1
+        }, unchanged: { _ in outcome != .clipboardChanged },
+        hasAccessibility: { outcome != .permissionRequired }) { _, unconfirmed in
+          if outcome == .unconfirmed { unconfirmed() }
+          return outcome == .attached
+        }
+      }
+      precondition(desktop.results.map(\.outcome) == [outcome])
+      desktop.advance(to: duration - 0.001)
+      precondition(!exited && desktop.visible?.outcome == outcome)
+      desktop.advance(to: duration)
+      precondition(exited == standalone && desktop.visible == nil)
+    }
+  }
+  print("PASS: picker outcomes last their full duration and only the standalone helper exits")
+}
+
+@MainActor func testPickerStartFailure() async {
+  for muted in [true, false] {
+    let desktop = FeedbackDesktop()
+    desktop.notifications = muted ? "off" : "all"
+    var exited = false
+    await withCheckedContinuation { done in
+      let picker = PickerSession(feedback: desktop.presenter(), settings: [:], capture: { nil },
+        standalone: true, terminate: { exited = true }, finished: { done.resume() })!
+      picker.contentSharingPickerStartDidFailWithError(Failure("Picker failed"))
+    }
+    precondition(desktop.results.map(\.outcome) == [.operationFailed])
+    if muted {
+      precondition(exited && desktop.visible == nil)
+    } else {
+      desktop.advance(to: 3.999)
+      precondition(!exited && desktop.visible?.message == "Couldn’t open the window picker. Choose a window again.")
+      desktop.advance(to: 4)
+      precondition(exited && desktop.visible == nil)
+    }
+  }
+  print("PASS: standalone picker failure exits immediately when muted and after four seconds otherwise")
+}
+
+@MainActor func testPickerRetry() async throws {
+  let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: temp) }
+  let desktop = FeedbackDesktop()
+  let feedback = desktop.presenter(peer: FeedbackPeer(directory: temp, window: 501))
+  let retry = desktop.presenter(peer: FeedbackPeer(directory: temp, window: 502))
+  let node = AXUIElementCreateApplication(10)
+  let pinned = ChatIdentity.Pinned(window: node, anchor: nil, selected: node, input: node, nodes: [node])
+  var exited = false
+  let picker = PickerSession(feedback: feedback, settings: [:], capture: { pinned },
+    standalone: true, terminate: { exited = true })!
+  await picker.complete { destination in
+    precondition(destination?.selected == node)
+    await picker.complete()
+    precondition(!exited && retry.beginPicker() == nil, "Late cancellation interrupted delivery")
+    await routeDelivery(.copy, feedback: feedback, copy: { 1 }, unchanged: { _ in true }) {
+      _, _ in preconditionFailure("Unexpected paste")
+    }
+  }
+  var cancelled = false
+  let second = PickerSession(feedback: retry, settings: [:], capture: { nil },
+    standalone: true, terminate: { cancelled = true })!
+  await second.complete()
+  await picker.complete { _ in preconditionFailure("Duplicate selection") }
+  precondition(cancelled && !exited && desktop.results.map(\.outcome) == [.copied])
+  desktop.advance(to: 1.499)
+  precondition(!exited && desktop.visible?.outcome == .copied)
+  desktop.advance(to: 1.5)
+  precondition(exited && desktop.visible == nil)
+  print("PASS: a second picker can cancel silently during copy feedback, never during delivery")
+}
+
 Task { @MainActor in
+  try! await testPickerRetry()
+  await testPickerDelivery()
+  await testPickerStartFailure()
   await testDisplayFeedback()
   await testPeerFeedback()
   testCaptureFailures()
