@@ -140,7 +140,8 @@ func verifyListenerSession() throws {
   let root = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try fs.createDirectory(at: root, withIntermediateDirectories: false)
   defer { try? fs.removeItem(at: root) }
-  let listener = ListenerSession(directory: root)
+  let marker = root.appendingPathComponent("preferences/shortcut-disabled")
+  let listener = ListenerSession(directory: root, disabled: marker)
   let source = root.appendingPathComponent("Pencere.swift")
   try Data().write(to: source)
   // Simulate an old listener with just a PID, then a listener of this build.
@@ -158,11 +159,58 @@ func verifyListenerSession() throws {
   try "\(getppid())\n\(getppid())\n\(source.path)".write(
     to: listener.origin, atomically: true, encoding: .utf8)
   precondition(!listener.current(source.path))
-  listener.release()
+  let staleClaim = try listener.claim(source.path, worker: getppid(), expectedOwner: String(getpid()))
+  precondition(!staleClaim && listener.owner == String(getppid()))
+  try listener.disable(from: .menu)
+  precondition(!fs.fileExists(atPath: marker.path))
+  try listener.release()
   precondition(listener.owner == String(getppid()))
   try listener.claim(source.path, worker: getppid())
-  listener.release()
-  precondition(listener.owner == nil)
+  try listener.release()
+  precondition(listener.owner == nil && !fs.fileExists(atPath: marker.path))
+  try listener.claim(source.path, worker: getppid())
+  try listener.disable(from: .menu)
+  precondition(listener.owner == nil && fs.fileExists(atPath: marker.path))
+  let lateClaim = try listener.claim(source.path, worker: getppid(), expectedOwner: "")
+  precondition(!lateClaim && listener.owner == nil)
+  try listener.enable()
+  let enabled = try listener.claim(source.path, worker: getppid(), expectedOwner: "")
+  precondition(enabled && listener.mine)
+  try listener.release()
   print("PASS: listener requires the same executable and plugin source, and releases only its own PID")
+
+  // An unreadable owner must not look like an empty session or a successful menu action.
+  try Data([0xff]).write(to: listener.file)
+  do {
+    try listener.disable(from: .menu)
+    preconditionFailure("menu silently ignored an unreadable session")
+  } catch {
+    precondition(!fs.fileExists(atPath: marker.path))
+  }
+  do {
+    try listener.claim(source.path, worker: getppid(), expectedOwner: "")
+    preconditionFailure("claim ignored an unreadable session")
+  } catch {
+    let data = try Data(contentsOf: listener.file)
+    precondition(data == Data([0xff]))
+  }
+  print("PASS: unreadable ownership fails explicitly without changing the preference or PID")
+
+  // With either lock order the user wins: reject the claim, or revoke it.
+  try listener.disable(from: .worker)
+  for _ in 0..<32 {
+    try listener.enable()
+    DispatchQueue.concurrentPerform(iterations: 2) { index in
+      if index == 0 {
+        try! listener.claim(source.path, worker: getppid(), expectedOwner: "")
+      } else {
+        try! listener.disable(from: .worker)
+      }
+    }
+    precondition(fs.fileExists(atPath: marker.path) && !fs.fileExists(atPath: listener.file.path))
+    let restart = try listener.claim(source.path, worker: getppid(), expectedOwner: "")
+    precondition(!restart)
+  }
+  print("PASS: concurrent worker disable and native claim always leave the shortcut disabled")
 }
 try verifyListenerSession()

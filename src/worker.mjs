@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile, rename, access, rm } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, rename, access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir, userInfo } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -18,12 +18,206 @@ async function binary(dir){
   }
   return path
 }
+let shutdown
+export function deactivate(){ shutdown?.() }
+
+// Without a startup snapshot we cannot assume that the PID predates us.
+// Signal 0 checks existence without stopping or disturbing a live owner.
+function isDeadOwner(pid){
+  const id=Number(pid)
+  if(!Number.isInteger(id) || id<=1 || id>2147483647) return false
+  try { process.kill(id,0); return false }
+  catch(err){ return err.code==='ESRCH' }
+}
+
+const off={running:false,screen:false,ax:false,post:false}
+async function status(path){
+  const {stdout}=await run(path,['status',source],{timeout:10000})
+  return JSON.parse(stdout)
+}
+async function waitForSpawn(child){
+  await new Promise((resolve,reject)=>{
+    child.once('error',reject)
+    child.once('spawn',resolve)
+  })
+  child.unref()
+  await new Promise(resolve=>setTimeout(resolve,400))
+}
+
+// The worker serializes decisions about its child. Disk reads are hints only:
+// ListenerSession makes the final decision under the cross-process lock.
+function shortcutLifecycle({orca,dir,library,enqueue,prepare}){
+  const disabled=library && join(library,'Application Support','local.pencere','shortcut-disabled')
+  async function isDisabled(){
+    try { await access(disabled); return true }
+    catch(err){ if(err.code==='ENOENT') return false; throw err }
+  }
+  async function launchStatus(path){
+    // Retry a failed probe once, without launching another process.
+    try { return await status(path) }
+    catch(err){
+      if(closed) throw err
+      orca.log(err.message)
+      return status(path)
+    }
+  }
+  const delays=[1000,3000,10000]
+  let closed=false, listener, timer, retries=0
+  // Remember the incumbent before even compiling. A retry may replace that
+  // PID, but never one that arrived while we were waiting for a new attempt.
+  let previousOwner, childPID
+  async function owner(){
+    try { return await readFile(join(dir,'session'),'utf8') }
+    catch(err){ if(err.code==='ENOENT') return ''; throw err }
+  }
+  function displaced(pid){
+    return pid && pid!==childPID && pid!==previousOwner
+  }
+  function resetRecovery(){
+    clearTimeout(timer)
+    timer=undefined
+    retries=0
+  }
+  function terminateListener(){
+    const child=listener
+    listener=undefined
+    child?.kill()
+  }
+  async function confirmLaunch(path){
+    const child=listener
+    const state=await launchStatus(path)
+    if(state.running || !child) return state
+    // A successful spawn can precede the native claim. Even the last launch
+    // gets its own bounded readiness check, independent of the restart budget.
+    for(let i=0;i<10 && child===listener && !closed;i++){
+      const pid=await owner()
+      if(pid===childPID || displaced(pid) || await isDisabled()) break
+      if(child.exitCode!=null || child.signalCode) return state
+      await new Promise(resolve=>setTimeout(resolve,400))
+    }
+    if(closed || child!==listener) return state
+    const final=await launchStatus(path)
+    if(!final.running && child===listener) terminateListener()
+    return final
+  }
+  function close(){
+    closed=true
+    resetRecovery()
+    terminateListener()
+  }
+  function publish(state){
+    if(!closed) orca.panels.post?.('shortcut.changed',state)
+  }
+  function recover(){
+    if(closed || timer || retries>=delays.length) return
+    const scheduled=setTimeout(()=>{
+      void enqueue(async()=>{
+        if(timer!==scheduled || closed) return
+        timer=undefined
+        await start('retry')
+      }).catch(e=>orca.log(e.message))
+    },delays[retries++])
+    timer=scheduled
+    timer.unref?.()
+  }
+  async function recoverIfNeeded(){
+    if(closed) return
+    try {
+      if(displaced(await owner()) || await isDisabled()) return resetRecovery()
+    }catch(err){
+      // A read failure consumes the same bounded budget as a failed launch.
+      orca.log(err.message)
+    }
+    recover()
+  }
+  async function launch(path,pid){
+    previousOwner=pid
+    terminateListener()
+    const child=spawn(path,['start',pid,source],{stdio:'ignore'})
+    listener=child
+    if(child.pid) childPID=String(child.pid)
+    const started=Date.now()
+    child.once('exit',()=>{
+      void enqueue(async()=>{
+        if(closed || child!==listener) return
+        listener=undefined
+        publish({running:false})
+        if(Date.now()-started>=60000) retries=0
+        await recoverIfNeeded()
+      }).catch(e=>orca.log(e.message))
+    })
+    try { await waitForSpawn(child) }
+    catch(err){
+      if(listener===child) listener=undefined
+      throw err
+    }
+    const state=await confirmLaunch(path)
+    if(state.running) previousOwner=undefined
+    else await recoverIfNeeded()
+    return state
+  }
+  async function start(reason){
+    if(closed || !dir) return off
+    const manual=reason==='enable'
+    try {
+      if(!manual && await isDisabled()) return off
+      const initialOwner=await owner()
+      if(reason!=='retry') previousOwner=initialOwner
+      else if(displaced(initialOwner)){
+        // If the first snapshot failed, only adopt a provably dead PID.
+        if(previousOwner!==undefined || childPID!==undefined || !isDeadOwner(initialOwner)) return off
+        previousOwner=initialOwner
+      }
+      const path=await prepare()
+      if(closed) return off
+      if(manual){
+        await run(path,['enable'],{timeout:10000})
+        resetRecovery()
+      }
+      let state=await status(path)
+      if(!state.running && !closed){
+        const pid=await owner()
+        if(!displaced(pid) && !await isDisabled() && !closed) state=await launch(path,pid)
+      }
+      publish(state)
+      return state
+    }catch(err){
+      if(manual){
+        await recoverIfNeeded()
+        throw err
+      }
+      orca.log(err.message)
+      publish({running:listener ? null : false,error:String(err.message).slice(0,260)})
+      recover()
+    }
+  }
+  async function stop(){
+    const path=await prepare()
+    if(closed) return off
+    // Until the persistent change succeeds, keep the child and retry budget.
+    await run(path,['disable'],{timeout:10000})
+    resetRecovery()
+    terminateListener()
+    publish({running:false})
+    return status(path)
+  }
+  return {
+    activate:()=>start('activate'),
+    enable:()=>start('enable'),
+    disable:stop,
+    close,
+    get closed(){ return closed }
+  }
+}
+
 export default function activate(orca) {
+  deactivate()
   // Orca mounts the real worker for offline checks, then deletes its temporary HOME.
   // Never launch native code there: Swift would still see the user's live session.
   const offline = process.env.ORCA_PLUGIN_TEST_ROOT !== undefined ||
     process.env.ORCA_PLUGIN_CHECK_PANELS !== undefined || /\/orca-plugin-env-[^/]+\/home\/?$/.test(homedir())
-  const dir = offline ? null : join(userInfo().homedir,'Library','Caches','local.pencere')
+  const library = offline ? null : join(userInfo().homedir,'Library')
+  const dir = library && join(library,'Caches','local.pencere')
   async function save(){
     if (!dir) return
     const data=await orca.settings.get()
@@ -37,42 +231,41 @@ export default function activate(orca) {
   let pending=Promise.resolve()
   function enqueue(task){ return pending=pending.catch(()=>{}).then(task) }
   orca.settings.onDidChange(()=>void enqueue(save).catch(e=>orca.log(e.message)))
-  function action(name){ return enqueue(()=>perform(name)) }
-  async function status(path){
-    const {stdout}=await run(path,['status',source])
-    return JSON.parse(stdout)
-  }
-  async function perform(name){
-    if (!dir) return {running:false,screen:false,ax:false,post:false}
+  async function prepare(){
     if(process.platform!=='darwin') throw Error('AppShot requires macOS.')
-    if (!await save()) throw Error('AppShot settings unavailable.')
-    // The cache can disappear while this worker is alive. Recheck on each action.
-    const path=await binary(dir)
-    let note
-    if(name==='permissions'||name==='test'){
-      const {stdout}=await run(path,[name],{timeout:18000})
-      note=stdout.trim()
-      orca.log(note)
-    }
-    if(name==='stop') await rm(join(dir,'session'),{force:true})
-    // Keep recent chat and capture series in the listener when the picker is opened from Orca.
-    const listener = name==='pick' && (await status(path)).running
-    if(listener){
-      const pid=await readFile(join(dir,'session'),'utf8')
-      const temp=join(dir,'pick-'+process.pid+'.tmp')
-      await writeFile(temp,pid,{mode:0o600})
-      await rename(temp,join(dir,'pick-request'))
-    }else if(name==='start'||name==='pick'){
-      const child=spawn(path,[name,source],{stdio:'ignore'})
-      await new Promise((resolve,reject)=>{child.once('error',reject);child.once('spawn',resolve)})
-      child.unref()
-      await new Promise(resolve=>setTimeout(resolve,400))
-    }
-    if(name==='stop') await new Promise(resolve=>setTimeout(resolve,400))
-    const state=await status(path)
-    orca.log('AppShot for Orca '+name+' running='+state.running)
-    return note ? {...state,note} : state
+    if(!await save()) throw Error('AppShot settings unavailable.')
+    // The cache can disappear while this worker is alive.
+    return binary(dir)
   }
+  const shortcut=shortcutLifecycle({orca,dir,library,enqueue,prepare})
+  shutdown=shortcut.close
+  function action(name){
+    return enqueue(async()=>{
+      if(!dir || shortcut.closed) return off
+      if(name==='start') return shortcut.enable()
+      if(name==='stop') return shortcut.disable()
+      const path=await prepare()
+      if(shortcut.closed) return off
+      let note
+      if(name==='permissions'||name==='test'){
+        const {stdout}=await run(path,[name],{timeout:18000})
+        note=stdout.trim()
+        orca.log(note)
+      }
+      const state=await status(path)
+      if(shortcut.closed) return off
+      if(name==='pick' && state.running){
+        const pid=await readFile(join(dir,'session'),'utf8')
+        const temp=join(dir,'pick-'+process.pid+'.tmp')
+        await writeFile(temp,pid,{mode:0o600})
+        await rename(temp,join(dir,'pick-request'))
+      }else if(name==='pick'){
+        await waitForSpawn(spawn(path,['pick',source],{stdio:'ignore'}))
+      }
+      return note ? {...state,note} : state
+    })
+  }
+  if(dir) void enqueue(shortcut.activate).catch(e=>orca.log(e.message))
   for(const name of ['start','pick','stop']){
     orca.commands.register(name,async()=>{
       const s=await action(name)
@@ -83,7 +276,11 @@ export default function activate(orca) {
     orca.panels.handle(name,async()=>{
       try{
         return await action(name)
-      }catch(err){orca.log(String(err)); return {error:String(err.message).slice(0,260)}}
+      }catch(err){
+        orca.log(String(err))
+        const state=name==='stop' ? await action('status').catch(()=>({})) : {running:null}
+        return {...state,error:String(err.message).slice(0,260)}
+      }
     })
   }
 }

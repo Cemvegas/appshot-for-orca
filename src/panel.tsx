@@ -1,6 +1,6 @@
 import { atom, Badge, Button, Heading, plugin, read, Row, set, Stack, Text, settings, Separator, Switch, Select, type PanelContext } from 'orca'
 
-type Info={targetID?:string,running?:boolean,screen?:boolean,ax?:boolean,post?:boolean,error?:string,note?:string}
+type Info={targetID?:string,running?:boolean|null,screen?:boolean,ax?:boolean,post?:boolean,error?:string,note?:string}
 const state=atom<Info>({})
 const pending=atom('')
 const prefs=atom<Record<string,unknown>>({})
@@ -9,24 +9,34 @@ async function act(action:string){
   if(read(pending))return
   set(pending,action)
   try{
-    const info=await plugin.request(action,undefined,{timeoutMs:120000})
-    set(state,info as Info)
-  }catch(e){set(state,{error:String(e)})}
+    const info=await plugin.request(action,undefined,{timeoutMs:120000}) as Info
+    set(state,action==='stop' && info.error ? {...read(state),...info} : info)
+    return info
+  }catch(e){
+    const previous=action==='stop' ? read(state) : {}
+    set(state,{...previous,error:String(e)})
+  }
   finally{set(pending,'')}
+}
+async function boot(){
+  await refresh()
+  await act('status')
 }
 export function setup(ctx:PanelContext){
   ctx.subscriptions.push(settings.onDidChange(()=>void refresh()))
-  void refresh()
-  void act('status')
+  ctx.subscriptions.push(plugin.on('shortcut.changed',payload=>set(state,{...read(state),note:undefined,error:undefined,...(payload as Info)})))
+  void boot()
 }
 export default function Panel(){
   const info=read(state),busy=!!read(pending),opt=read(prefs)
-  const enabled=!!info.running,ready=info.ax && info.post
+  const shortcut=info.running==null?'Unknown':info.running?'On':'Off'
+  const ready=info.ax && info.post
   const keys=opt.shortcut==='alternate'?'⌃ ⌥ ⌘':'Left ⌘ and Right ⌘'
   return <Stack gap="md">
-    <Row justify="between"><Heading>AppShot for Orca</Heading><Badge tone="accent">{busy?'Working…':enabled?'On':'Off'}</Badge></Row>
+    <Row justify="between"><Heading>AppShot for Orca</Heading><Badge tone="accent">{busy?'Working…':shortcut}</Badge></Row>
     <Text>Bring a window to the front. Press {keys} together, then release.</Text>
-    <Button disabled={busy} onPress={()=>act(enabled?'stop':'start')}>{enabled?'Disable shortcut':'Enable shortcut'}</Button>
+    {shortcut!=='On'?<Button disabled={busy} onPress={()=>act('start')}>Enable shortcut</Button>:null}
+    {shortcut!=='Off'?<Button disabled={busy} onPress={()=>act('stop')}>Disable shortcut</Button>:null}
     <Button variant="ghost" disabled={busy} onPress={()=>act('pick')}>Choose window · ⌘⌥⇧P</Button>
     <Separator/>
     <Select label="Chat destination" value={String(opt.target??'current')} options={[

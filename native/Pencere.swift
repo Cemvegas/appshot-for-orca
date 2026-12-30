@@ -7,7 +7,9 @@ import ScreenCaptureKit
 
 let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
   "Library/Caches/local.pencere")
-let session = ListenerSession(directory: cache)
+let session = ListenerSession(directory: cache,
+  disabled: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+    "Library/Application Support/local.pencere/shortcut-disabled"))
 let orcaID = "com.stablyai.orca"
 let mode = CommandLine.arguments.dropFirst().first ?? "status"
 let wm = NSWorkspace.shared
@@ -24,17 +26,62 @@ func options() -> [String: Any] {
 // A live PID alone might belong to another build, a dev load or a recycled process.
 struct ListenerSession {
   let directory: URL
+  let disabled: URL
   var file: URL { directory.appendingPathComponent("session") }
   var origin: URL { directory.appendingPathComponent("session-source") }
-  var owner: String? { try? String(contentsOf: file, encoding: .utf8) }
+  // A failed read is safe for a negative status probe, never for a mutation.
+  private func readOwner() throws -> String? {
+    do { return try String(contentsOf: file, encoding: .utf8) }
+    catch CocoaError.fileReadNoSuchFile { return nil }
+  }
+  var owner: String? { try? readOwner() }
   var mine: Bool { owner == String(getpid()) }
 
-  func claim(_ source: String, worker: pid_t) throws {
-    try "\(getpid())\n\(worker)\n\(source)".write(to: origin, atomically: true, encoding: .utf8)
-    try String(getpid()).write(to: file, atomically: true, encoding: .utf8)
+  // Every writer (including the worker's CLI requests) takes this same lock.
+  private func withLock<T>(_ body: () throws -> T) throws -> T {
+    let lock = open(directory.appendingPathComponent("session.lock").path,
+      O_CREAT | O_RDWR | O_EXLOCK, 0o600)
+    guard lock >= 0 else { throw POSIXError(.EIO) }
+    defer { close(lock) }
+    return try body()
   }
-  func release() {
-    if mine { try? FileManager.default.removeItem(at: file) }
+  @discardableResult
+  func claim(_ source: String, worker: pid_t, expectedOwner: String? = nil) throws -> Bool {
+    try withLock {
+      if let expectedOwner, (try readOwner() ?? "") != expectedOwner { return false }
+      // Only a missing marker permits startup. An unreadable preference is
+      // a transient failure that the worker can retry.
+      if access(disabled.path, F_OK) == 0 { return false }
+      guard errno == ENOENT else { throw POSIXError(.EIO) }
+      try "\(getpid())\n\(worker)\n\(source)".write(to: origin, atomically: true, encoding: .utf8)
+      try String(getpid()).write(to: file, atomically: true, encoding: .utf8)
+      return true
+    }
+  }
+  private func removeIfPresent(_ url: URL) throws {
+    guard unlink(url.path) == 0 || errno == ENOENT else {
+      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+  }
+  func enable() throws {
+    try withLock { try removeIfPresent(disabled) }
+  }
+  enum Control { case menu, worker }
+  func disable(from control: Control) throws {
+    try withLock {
+      // A stale menu belongs to its old process. A panel or command applies
+      // to the shortcut even when a replacement just completed its claim.
+      if control == .menu, try readOwner() != String(getpid()) { return }
+      try FileManager.default.createDirectory(
+        at: disabled.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data().write(to: disabled, options: .atomic)
+      try removeIfPresent(file)
+    }
+  }
+  func release() throws {
+    try withLock {
+      if try readOwner() == String(getpid()) { try removeIfPresent(file) }
+    }
   }
   func current(_ source: String?, worker: pid_t = getppid()) -> Bool {
     // A replacement worker can arrive before the previous child notices parent
@@ -1106,7 +1153,8 @@ struct Trigger {
   }
 }
 @MainActor final class Listener: NSObject, SCContentSharingPickerObserver {
-  var trigger = Trigger(), busy = false, settings = options(), tick = 0
+  // Ignore a chord already held when the worker starts or recovers.
+  var trigger = Trigger(locked: true), busy = false, settings = options(), tick = 0
   var selection: ChatIdentity.Pinned?
   var item: NSStatusItem?
   let source = CommandLine.arguments.last!
@@ -1114,7 +1162,10 @@ struct Trigger {
   let worker = getppid()
   func start() {
     guard worker > 1, !session.current(source), orca != nil, getppid() == worker else { exit(0) }
-    do { try session.claim(source, worker: worker) } catch {
+    let expectedOwner = CommandLine.arguments.count == 4 ? CommandLine.arguments[2] : nil
+    do {
+      guard try session.claim(source, worker: worker, expectedOwner: expectedOwner) else { exit(0) }
+    } catch {
       exit(1)
     }
     let bar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1123,7 +1174,7 @@ struct Trigger {
       ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: "AppShot for Orca")
     bar.button?.toolTip = "AppShot for Orca"
     let menu = NSMenu()
-    for (name, action) in [("Choose window…", #selector(pick)), ("Disable shortcut", #selector(stop))]
+    for (name, action) in [("Choose window…", #selector(pick)), ("Disable shortcut", #selector(disableShortcut))]
     {
       menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
     }
@@ -1133,8 +1184,16 @@ struct Trigger {
       MainActor.assumeIsolated { self.poll() }
     }.tolerance = 0.008
   }
-  @objc func stop() {
-    session.release()
+  @objc func disableShortcut() {
+    do {
+      try session.disable(from: .menu)
+      exit(0)
+    } catch {
+      alert("Could not disable shortcut", error.localizedDescription)
+    }
+  }
+  func stop() {
+    try? session.release()
     exit(0)
   }
   var ownsShortcut: Bool {
@@ -1301,6 +1360,16 @@ func unitTests() {
 if mode == "unit" {
   unitTests()
   exit(0)
+}
+if mode == "enable" || mode == "disable" {
+  do {
+    if mode == "enable" { try session.enable() }
+    else { try session.disable(from: .worker) }
+    exit(0)
+  } catch {
+    FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+    exit(1)
+  }
 }
 if mode == "status" {
   let source = CommandLine.arguments.dropFirst(2).first
