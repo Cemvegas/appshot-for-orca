@@ -1646,28 +1646,24 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   try? lines.joined(separator: "\n").write(
     to: cache.appendingPathComponent("last-failure"), atomically: true, encoding: .utf8)
 }
-@MainActor func deliver(
-  _ image: CGImage, _ text: String?, _ settings: [String: Any],
-  pinned: ChatIdentity.Pinned?, display: CGDirectDisplayID?
-) async throws {
-  let output = try preview(image, text)
-  guard let data = NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
-  else { throw CaptureProblem.png }
-  let board = NSPasteboard.general
-  let target = PasteMode(rawValue: settings["target"] as? String ?? "current") ?? .copy
-  var reason = DeliveryStage.snapshot
-  await routeDelivery(
-    target, feedback: .shared, display: display,
-    copy: {
-      // Keep our own generation. A later changeCount may already belong to another app.
-      let generation = board.clearContents()
-      guard board.setData(data, forType: .png) else {
-        throw Failure("Couldn’t copy the screenshot to the clipboard.")
-      }
-      return generation
-    }, unchanged: { board.changeCount == $0 },
-    hasAccessibility: { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
-  ) { change in
+@MainActor struct DeliveryIO {
+  let copy: (Data) throws -> Int
+  let unchanged: (Int) -> Bool
+  let hasAccessibility: () -> Bool
+  let attach: (PasteMode, Int, ChatIdentity.Pinned?) async -> AttachmentResult
+
+  static let live = DeliveryIO(copy: { data in
+    let board = NSPasteboard.general
+    // Keep our own generation. A later changeCount may already belong to another app.
+    let generation = board.clearContents()
+    guard board.setData(data, forType: .png) else {
+      throw Failure("Couldn’t copy the screenshot to the clipboard.")
+    }
+    return generation
+  }, unchanged: { NSPasteboard.general.changeCount == $0 },
+  hasAccessibility: { AXIsProcessTrusted() && CGPreflightPostEventAccess() },
+  attach: { target, change, pinned in
+    var reason = DeliveryStage.snapshot
     let result = await paste(target, change, pinned, stage: { reason = $0 })
     switch result {
     case .attached: DeliveryStage.attached.record()
@@ -1677,6 +1673,22 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
       captureFailure(reason, pinned)
     }
     return result
+  })
+
+  func capture(settings: [String: Any], pinned: ChatIdentity.Pinned?, feedback: Feedback,
+    _ source: (inout CGDirectDisplayID?) async throws -> (CGImage, String?)
+  ) async {
+    var display: CGDirectDisplayID?
+    do {
+      let (image, text) = try await source(&display)
+      let output = try preview(image, text)
+      guard let data = NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
+      else { throw CaptureProblem.png }
+      let target = PasteMode(rawValue: settings["target"] as? String ?? "current") ?? .copy
+      await routeDelivery(target, feedback: feedback, display: display,
+        copy: { try copy(data) }, unchanged: unchanged, hasAccessibility: hasAccessibility
+      ) { change in await attach(target, change, pinned) }
+    } catch { feedback.reportFailure(error, display: display) }
   }
 }
 struct Trigger {
@@ -1790,13 +1802,13 @@ struct Trigger {
     busy = true
     Task {
       defer { busy = false }
-      var display: CGDirectDisplayID?
-      do {
+      await Self.captureShortcut(settings: settings, pinned: destination, feedback: .shared, io: .live) {
+        display, includeText in
         let source = try await frontFilter(pid, id)
         display = Feedback.shared.sourceDisplay(for: source.frame)
         guard app.isActive, windowID(pid) == id else { throw CaptureProblem.windowChanged }
         let image = try await screenshot(source.filter)
-        let text = settings["text"] as? Bool == true ? accessible(app, id) : nil
+        let text = includeText ? accessible(app, id) : nil
         for _ in 0..<100 {
           if CGEventSource.flagsState(.combinedSessionState).rawValue & 0x1c0000 == 0 { break }
           await pause(25)
@@ -1804,8 +1816,16 @@ struct Trigger {
         guard app.isActive, windowID(pid) == id else {
           throw CaptureProblem.windowChanged
         }
-        try await deliver(image, text, settings, pinned: destination, display: display)
-      } catch { Feedback.shared.reportFailure(error, display: display) }
+        return (image, text)
+      }
+    }
+  }
+  static func captureShortcut(settings: [String: Any], pinned: ChatIdentity.Pinned?,
+    feedback: Feedback, io: DeliveryIO,
+    source: (inout CGDirectDisplayID?, Bool) async throws -> (CGImage, String?)
+  ) async {
+    await io.capture(settings: settings, pinned: pinned, feedback: feedback) { display in
+      try await source(&display, settings["text"] as? Bool == true)
     }
   }
   @objc func pick() {
@@ -1880,17 +1900,18 @@ struct Trigger {
       await self.complete { _ in self.feedback.reportFailure(error, fallback: .picker) }
     }
   }
+  func selectedWindow(io: DeliveryIO, source: (inout CGDirectDisplayID?) async throws -> CGImage) async {
+    await complete { pinned in
+      await io.capture(settings: settings, pinned: pinned, feedback: feedback) { display in
+        (try await source(&display), nil)
+      }
+    }
+  }
   nonisolated func contentSharingPicker(
     _ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?
   ) {
     Task { @MainActor in
-      await self.complete { pinned in
-        var display: CGDirectDisplayID?
-        do {
-          let image = try await pickedWindow(filter, display: &display)
-          try await deliver(image, nil, self.settings, pinned: pinned, display: display)
-        } catch { self.feedback.reportFailure(error, display: display) }
-      }
+      await self.selectedWindow(io: .live) { try await pickedWindow(filter, display: &$0) }
     }
   }
 }

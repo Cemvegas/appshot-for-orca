@@ -573,36 +573,62 @@
   print("PASS: screen access denial names the permission for six seconds without suggesting paste")
 }
 
-@MainActor func testPickerDelivery() async {
+@MainActor func testCaptureEntries() async {
   let cases: [(CaptureOutcome, TimeInterval)] = [
     (.attached, 1), (.copied, 1.5), (.deliveryFailed, 4), (.unconfirmed, 4),
     (.clipboardChanged, 4), (.operationFailed, 4), (.permissionRequired, 6),
   ]
-  for standalone in [true, false] {
+  let image = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+  let node = AXUIElementCreateApplication(10)
+  let pinned = ChatIdentity.Pinned(window: node, anchor: nil, selected: node, input: node, nodes: [node])
+  enum Entry { case shortcut, picker, standalone }
+  for entry in [Entry.shortcut, .picker, .standalone] {
     for (outcome, duration) in cases {
       let desktop = FeedbackDesktop()
+      let source = CGRect(x: 100, y: 0, width: 100, height: 100)
+      desktop.screens = [FeedbackScreen(id: 1, bounds: .zero, visible: .zero),
+        FeedbackScreen(id: 2, bounds: source, visible: source)]
       let feedback = desktop.presenter()
-      var exited = false
-      let picker = PickerSession(feedback: feedback, settings: [:], capture: { nil },
-        standalone: standalone, terminate: { exited = true })!
-      await picker.complete { _ in
-        await routeDelivery(outcome == .copied ? .copy : .current, feedback: feedback, copy: {
-          if outcome == .operationFailed { throw Failure("Copy failed") }
-          return 1
-        }, unchanged: { _ in outcome != .clipboardChanged },
-        hasAccessibility: { outcome != .permissionRequired }) { _ in
-          if outcome == .unconfirmed { return .unconfirmed }
-          return outcome == .attached ? .attached : .failed
+      let settings: [String: Any] = ["target": outcome == .copied ? "copy" : "new", "text": true]
+      var exited = false, copies = 0, attempts = 0
+      let io = DeliveryIO(copy: { data in
+        copies += 1
+        precondition(NSBitmapImageRep(data: data)?.pixelsWide == 4)
+        if outcome == .operationFailed { throw Failure("Copy failed") }
+        return 7
+      }, unchanged: { $0 == 7 && outcome != .clipboardChanged },
+      hasAccessibility: { outcome != .permissionRequired }, attach: { target, change, destination in
+        attempts += 1
+        precondition(target == .new && change == 7 && destination?.selected == node)
+        if outcome == .unconfirmed { return .unconfirmed }
+        return outcome == .attached ? .attached : .failed
+      })
+      if entry == .shortcut {
+        await Listener.captureShortcut(settings: settings, pinned: pinned, feedback: feedback, io: io) {
+          display, includeText in
+          precondition(includeText)
+          display = feedback.sourceDisplay(for: source)
+          return (image, nil)
+        }
+      } else {
+        let picker = PickerSession(feedback: feedback, settings: settings, capture: { pinned },
+          standalone: entry == .standalone, terminate: { exited = true })!
+        await picker.selectedWindow(io: io) { display in
+          display = feedback.sourceDisplay(for: source)
+          return image
         }
       }
+      let skip = [CaptureOutcome.copied, .operationFailed, .clipboardChanged].contains(outcome)
+      precondition(copies == 1 && attempts == (skip ? 0 : 1))
       precondition(desktop.results.map(\.outcome) == [outcome])
       desktop.advance(to: duration - 0.001)
-      precondition(!exited && desktop.visible?.outcome == outcome)
+      precondition(!exited && desktop.visible?.outcome == outcome && desktop.visible?.visibleFrame == source)
       desktop.advance(to: duration)
-      precondition(exited == standalone && desktop.visible == nil)
+      precondition(exited == (entry == .standalone) && desktop.visible == nil)
     }
   }
-  print("PASS: picker outcomes last their full duration and only the standalone helper exits")
+  print("PASS: shortcut and picker share delivery settings, source display and duration. Only standalone exits")
 }
 
 @MainActor func testPickerStartFailure() async {
@@ -663,7 +689,7 @@
 
 Task { @MainActor in
   try! await testPickerRetry()
-  await testPickerDelivery()
+  await testCaptureEntries()
   await testPickerStartFailure()
   await testDisplayFeedback()
   await testPeerFeedback()
