@@ -252,6 +252,16 @@
   precondition(late.visible == nil)
   print("PASS: the picker excludes retiring panels and a new helper waits until selection ends")
 
+  precondition(chooser.beginPicker() != nil)
+  listener.report(.permissionRequired)
+  pickerHost.notifications = "errors"
+  chooser.report(.copied)
+  chooser.endPicker()
+  late.advance(to: 26)
+  precondition(late.visible == nil && pickerHost.results.last?.outcome == .copied,
+    "A queued warning cannot appear for the first time after a newer muted result")
+  print("PASS: a filtered result invalidates an older presentation still waiting for the picker")
+
   var latest: CaptureOutcome?
   let newer = Feedback(record: { latest = $0.outcome }, show: { late.visible = $0 },
     hide: { late.visible = nil }, peer: FeedbackPeer(directory: temp, window: 105))

@@ -801,8 +801,9 @@ struct CaptureNotice {
     notify_register_check(name + ".visible", &visibleToken)
     notify_register_dispatch(name, &token, .main) { [weak self] _ in
       guard let self else { return }
-      if self.current == self.window { self.resume?() }
-      else { self.replaced?() }
+      let owner = self.current
+      if owner == self.window { self.resume?() }
+      else if owner != nil || self.resume != nil { self.replaced?() }
     }
   }
   deinit {
@@ -826,7 +827,14 @@ struct CaptureNotice {
     if publication < 0 && errno == EWOULDBLOCK { return false }
     defer { if publication >= 0 { close(publication) } }
     write()
-    if showing { request() }
+    if showing {
+      request()
+    } else {
+      // A muted capture preserves a visible warning, but an older request
+      // must not be shown for the first time after this newer result.
+      notify_set_state(token, 0)
+      notify_post(name)
+    }
     return true
   }
   func request() {
@@ -1041,7 +1049,8 @@ enum NotificationMode: String {
         guard peer.current == peer.window else { dismiss(); return }
         let admission = peer.acquire()
         switch admission {
-        case .ready: break
+        case .ready:
+          guard peer.current == peer.window else { dismiss(); return }
         case .unavailable: dismiss(); return
         case .busy, .selecting:
           // Wake immediately on release. Check periodically in case a helper
