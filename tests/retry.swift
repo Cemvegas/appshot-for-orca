@@ -162,12 +162,14 @@
   print("PASS: Clipboard only shows a blue clipboard for 1.5 seconds and skips Orca")
 
   let noCopy = FeedbackDesktop()
-  do {
-    try await routeDelivery(.copy, feedback: noCopy.presenter(),
-      copy: { throw Failure("Clipboard unavailable") }, unchanged: { _ in true }
-    ) { _, _ in preconditionFailure("No image to paste") }
-  } catch {}
-  precondition(noCopy.visible?.outcome != .copied && !noCopy.results.contains { $0.outcome == .copied })
+  await routeDelivery(.copy, feedback: noCopy.presenter(),
+    copy: { throw Failure("Clipboard unavailable") }, unchanged: { _ in true }
+  ) { _, _ in preconditionFailure("No image to paste") }
+  precondition(noCopy.results.map(\.outcome) == [.operationFailed], "report the clipboard failure")
+  noCopy.advance(to: 3.999)
+  precondition(noCopy.visible?.message == "Couldn’t copy to the clipboard. Capture the window again.")
+  noCopy.advance(to: 4)
+  precondition(noCopy.visible == nil)
 
   for outcome in [CaptureOutcome.deliveryFailed, .unconfirmed, .clipboardChanged] {
     let failed = FeedbackDesktop()
@@ -254,7 +256,7 @@
       change == 7 && name != "clipboard-changed" && !(name == "changed-after-paste" && pastes > 0)
     }
     await routeDelivery(.current, feedback: desktop.presenter(), copy: { 7 },
-      unchanged: unchanged
+      unchanged: unchanged, hasAccessibility: { name != "changed-after-paste" }
     ) { change, unconfirmed in
       let ui = PasteUI(
         active: { true }, unchanged: { unchanged(change) }, released: { true }, window: { window },
@@ -277,7 +279,76 @@
   }
 }
 
+@MainActor func testDeniedAccessibility() async {
+  for sameImage in [true, false] {
+    let desktop = FeedbackDesktop()
+    await routeDelivery(.current, feedback: desktop.presenter(),
+      copy: { 72 }, unchanged: { sameImage && $0 == 72 }, hasAccessibility: { false }
+    ) { _, _ in false }
+    precondition(desktop.results.map(\.outcome) == [.permissionRequired])
+    desktop.advance(to: 5.999)
+    let message = desktop.visible?.message ?? ""
+    precondition(message.contains("System Settings → Privacy & Security → Accessibility"))
+    precondition(message.contains("⌘V in the intended chat") == sameImage)
+    precondition(message.contains("Clipboard changed") != sameImage)
+    desktop.advance(to: 6)
+    precondition(desktop.visible == nil)
+  }
+  print("PASS: denied Accessibility shows one six-second warning with safe recovery")
+}
+
+@MainActor func testCaptureFailures() {
+  let cancelled = FeedbackDesktop()
+  let feedback = cancelled.presenter()
+  feedback.report(.attached)
+  cancelled.advance(to: 2)
+  feedback.reportFailure(CancellationError())
+  precondition(cancelled.visible == nil && cancelled.results.map(\.outcome) == [.attached])
+  print("PASS: cancelling text preview is silent and retains Last capture")
+
+  feedback.shortcutDisableFailed()
+  cancelled.advance(to: 5.999)
+  precondition(cancelled.visible?.message == "Couldn’t disable the shortcut. Try again in the AppShot panel.")
+  precondition(cancelled.results.map(\.outcome) == [.attached])
+  cancelled.advance(to: 6)
+  precondition(cancelled.visible == nil)
+  print("PASS: failing to disable the shortcut warns for four seconds and retains Last capture")
+
+  let unknown = Failure("Private title and draft text")
+  let problems: [(Error, CaptureProblem, String)] = [
+    (unknown, .capture, "Couldn’t capture the window. Select it again and retry."),
+    (unknown, .picker, "Couldn’t open the window picker. Choose a window again."),
+    (CaptureProblem.windowMissing, .capture, "Window not found. Bring it to the front and try again."),
+    (CaptureProblem.windowChanged, .capture, "The window changed. Select it again and retry."),
+    (CaptureProblem.png, .capture, "Couldn’t create a PNG. Capture a smaller window."),
+    (CaptureProblem.text, .capture, "The text didn’t fit. Try again with Image only."),
+  ]
+  for (error, fallback, message) in problems {
+    let desktop = FeedbackDesktop()
+    desktop.presenter().reportFailure(error, fallback: fallback)
+    precondition(desktop.results.map(\.outcome) == [.operationFailed])
+    desktop.advance(to: 3.999)
+    precondition(desktop.visible?.message == message)
+    desktop.advance(to: 4)
+    precondition(desktop.visible == nil)
+  }
+  print("PASS: picker, window and image failures give four seconds of guidance without raw diagnostics")
+
+  let screen = FeedbackDesktop()
+  screen.presenter().reportFailure(SCStreamError(.userDeclined))
+  precondition(screen.results.map(\.outcome) == [.permissionRequired])
+  screen.advance(to: 5.999)
+  let notice = screen.visible?.message ?? ""
+  precondition(notice.contains("System Settings → Privacy & Security → Screen & System Audio Recording"))
+  precondition(!notice.contains("⌘V"))
+  screen.advance(to: 6)
+  precondition(screen.visible == nil)
+  print("PASS: screen access denial names the permission for six seconds without suggesting paste")
+}
+
 Task { @MainActor in
+  testCaptureFailures()
+  await testDeniedAccessibility()
   await testDeliveryWarnings()
   try! await testLastCapture()
   await testSuccessFeedback()
