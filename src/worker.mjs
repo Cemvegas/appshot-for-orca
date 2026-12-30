@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile, rename, access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir, userInfo } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { validCapture } from './capture.mjs'
 const run = promisify(execFile)
 const source = fileURLToPath(new URL('../native/Pencere.swift',import.meta.url))
 async function binary(dir){
@@ -31,15 +32,11 @@ function isDeadOwner(pid){
   catch(err){ return err.code==='ESRCH' }
 }
 
-const outcomes=new Set(['attached','copied','deliveryFailed','unconfirmed','clipboardChanged',
-  'operationFailed','permissionRequired'])
 async function lastCapture(file){
   if(!file) return null
   try{
     const value=JSON.parse(await readFile(file,'utf8'))
-    const {outcome,timestamp}=value
-    if(Object.keys(value).length===2 && outcomes.has(outcome) &&
-      Number.isSafeInteger(timestamp) && timestamp>0 && timestamp<=Date.now()) return {outcome,timestamp}
+    if(validCapture(value)) return value
   }catch{} // Missing, unreadable or invalid. Never infer a time from last-result.
   return null
 }

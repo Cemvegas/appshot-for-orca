@@ -1,19 +1,10 @@
 import { atom, Badge, Button, Heading, plugin, read, Row, set, Stack, Text, settings, Separator, Switch, Select, type PanelContext } from 'orca'
+import { captureLabels, validCapture } from './capture.mjs'
 
-const captureLabels={
-  attached:'Screenshot attached',
-  copied:'Screenshot copied',
-  deliveryFailed:'Couldn’t attach screenshot',
-  unconfirmed:'Attachment unconfirmed. Check the draft before pasting again',
-  clipboardChanged:'Clipboard changed. Capture again',
-  operationFailed:'Capture failed',
-  permissionRequired:'Permission required'
-}
 type Capture={outcome:keyof typeof captureLabels,timestamp:number}
 const lastCapture=atom<Capture|null>(null)
 function describeCapture(result:Capture|null){
-  if(!result || !Object.hasOwn(captureLabels,result.outcome) ||
-    !Number.isSafeInteger(result.timestamp) || result.timestamp<=0 || result.timestamp>Date.now()) return 'No capture recorded'
+  if(!result || !validCapture(result)) return 'No capture recorded'
   const time=new Date(result.timestamp).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
   return captureLabels[result.outcome]+' · '+time
 }

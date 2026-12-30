@@ -69,6 +69,13 @@ test('Last capture is empty without a timestamp, refreshes and reopens while not
  lastCapture={outcome:'attached'}
  await view.press({text:'Refresh'})
  assert.ok(view.find({text:'No capture recorded'}))
+ for(const invalid of [
+   {outcome:['attached'],timestamp:1760000001250},
+   {outcome:'attached',timestamp:1760000001250,title:'private title'}
+ ]){
+   await view.post('capture.changed',invalid)
+   assert.ok(view.find({text:'No capture recorded'}))
+ }
  lastCapture={outcome:'attached',timestamp:1760000001250}
  await view.press({text:'Refresh'})
  assert.ok(view.find({text:/Screenshot attached · .*2025.*\d+:\d\d/}))
