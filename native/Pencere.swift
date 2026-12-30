@@ -616,7 +616,7 @@ enum CaptureOutcome: String, CaseIterable {
   var isProblem: Bool { self != .attached && self != .copied }
   var guidance: String? {
     switch self {
-    case .deliveryFailed: return "Couldn’t attach. Press ⌘V in the intended chat."
+    case .deliveryFailed: return "Couldn’t attach. Capture the window again."
     case .clipboardChanged: return "Clipboard changed. Capture the window again."
     case .unconfirmed: return "Check the draft before pasting again."
     default: return nil
@@ -670,6 +670,20 @@ struct FeedbackScreen {
       else { return nil }
       return FeedbackScreen(id: id, bounds: CGDisplayBounds(id), visible: screen.visibleFrame)
     }
+  }
+}
+
+struct PasteAdvice {
+  let unchanged: () -> Bool
+  let needsAccessibility: Bool
+
+  func message(available: Bool) -> String {
+    if needsAccessibility {
+      let recovery = available ? "Press ⌘V in the intended chat." : "Clipboard changed. Capture again."
+      return "Allow AppShot in System Settings → Privacy & Security → Accessibility. " + recovery
+    }
+    return available ? "Couldn’t attach. Press ⌘V in the intended chat."
+      : "Clipboard changed. Capture the window again."
   }
 }
 
@@ -918,16 +932,20 @@ struct CaptureNotice {
       message: problem.rawValue, display: display)
   }
 
-  func report(_ outcome: CaptureOutcome, message: String? = nil, display: CGDirectDisplayID? = nil) {
+  func report(_ outcome: CaptureOutcome, message: String? = nil, display: CGDirectDisplayID? = nil,
+    advice: PasteAdvice? = nil
+  ) {
     try? record(CaptureResult(outcome: outcome, timestamp: now()))
-    present(outcome, message: message, display: display)
+    present(outcome, message: message, display: display, advice: advice)
   }
 
   func shortcutDisableFailed() {
     present(.operationFailed, message: "Couldn’t disable the shortcut. Try again in the AppShot panel.")
   }
 
-  private func present(_ outcome: CaptureOutcome, message: String?, display: CGDirectDisplayID? = nil) {
+  private func present(_ outcome: CaptureOutcome, message: String?, display: CGDirectDisplayID? = nil,
+    advice: PasteAdvice? = nil
+  ) {
     switch notifications() {
     case "off": return
     case "errors" where !outcome.isProblem: return
@@ -950,7 +968,26 @@ struct CaptureNotice {
       do {
         let available = screens()
         let frame = available.first { $0.id == display }?.visible ?? available.first?.visible
-        try show(CaptureNotice(outcome: outcome, message: message, visibleFrame: frame))
+        func render(_ text: String?) throws {
+          try show(CaptureNotice(outcome: outcome, message: text, visibleFrame: frame))
+        }
+        if let advice {
+          // Only watch a visible paste suggestion. Revising it keeps the original
+          // dismissal deadline and must never publish a second capture result.
+          func checkClipboard() {
+            after(0.1) {
+              guard self.active == id else { return }
+              if advice.unchanged() { checkClipboard(); return }
+              do { try render(advice.message(available: false)) }
+              catch { self.dismiss() }
+            }
+          }
+          let available = advice.unchanged()
+          try render(advice.message(available: available))
+          if available { checkClipboard() }
+        } else {
+          try render(message)
+        }
         after(outcome.duration) {
           if self.active == id { self.dismiss() }
         }
@@ -965,7 +1002,7 @@ struct CaptureNotice {
 
 @discardableResult @MainActor func routeDelivery(
   _ target: PasteMode, feedback: Feedback, display: CGDirectDisplayID? = nil,
-  copy: () throws -> Int, unchanged: (Int) -> Bool,
+  copy: () throws -> Int, unchanged: @escaping (Int) -> Bool,
   hasAccessibility: () -> Bool = { true },
   attach: (Int, @escaping () -> Void) async -> Bool
 ) async -> CaptureOutcome {
@@ -978,22 +1015,22 @@ struct CaptureNotice {
   let stillCopied = unchanged(change)
   var uncertain = false
   let outcome: CaptureOutcome
-  var message: String?
+  var advice: PasteAdvice?
   if target == .copy {
     outcome = stillCopied ? .copied : .clipboardChanged
   } else if stillCopied, await attach(change, { uncertain = true }) {
     outcome = .attached
   } else if uncertain {
     outcome = .unconfirmed
-  } else if !hasAccessibility() {
-    outcome = .permissionRequired
-    let recovery = unchanged(change)
-      ? "Press ⌘V in the intended chat." : "Clipboard changed. Capture again."
-    message = "Allow AppShot in System Settings → Privacy & Security → Accessibility. " + recovery
   } else {
-    outcome = unchanged(change) ? .deliveryFailed : .clipboardChanged
+    let needsAccessibility = !hasAccessibility()
+    let available = stillCopied && unchanged(change)
+    outcome = needsAccessibility ? .permissionRequired : (available ? .deliveryFailed : .clipboardChanged)
+    if needsAccessibility || available {
+      advice = PasteAdvice(unchanged: { available && unchanged(change) }, needsAccessibility: needsAccessibility)
+    }
   }
-  feedback.report(outcome, message: message, display: display)
+  feedback.report(outcome, display: display, advice: advice)
   return outcome
 }
 

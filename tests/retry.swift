@@ -354,6 +354,35 @@
   print("PASS: a new generation after the write prevents delivery and manual paste advice")
 }
 
+@MainActor func testStalePasteAdvice() async {
+  for authorized in [true, false] {
+    let desktop = FeedbackDesktop()
+    desktop.notifications = "errors"
+    let feedback = desktop.presenter()
+    var generation = 1
+    var attempts = 0
+    await routeDelivery(.current, feedback: feedback, copy: { generation },
+      unchanged: { $0 == generation }, hasAccessibility: { authorized }
+    ) { _, _ in attempts += 1; return false }
+    precondition(desktop.visible?.message?.contains("⌘V") == true)
+    desktop.advance(to: 1)
+    await routeDelivery(.copy, feedback: feedback, copy: { generation += 1; return generation },
+      unchanged: { $0 == generation }
+    ) { _, _ in preconditionFailure("Unexpected paste") }
+    desktop.advance(to: 1.2)
+    let updated = desktop.visible?.message ?? ""
+    precondition(!updated.contains("⌘V") && updated.contains("Clipboard changed"), "Stale paste advice")
+    precondition(authorized || updated.contains("Accessibility"))
+    let duration = authorized ? 4.0 : 6.0
+    desktop.advance(to: duration - 0.001)
+    precondition(desktop.visible?.message == updated)
+    desktop.advance(to: duration)
+    precondition(desktop.visible == nil && attempts == 1 && generation == 2)
+    precondition(desktop.results.map(\.outcome) == [authorized ? .deliveryFailed : .permissionRequired, .copied])
+  }
+  print("PASS: filtered copies invalidate paste advice without restarting feedback or repeating delivery")
+}
+
 @MainActor func testDeliveryWarnings() async {
   let box = AXUIElementCreateApplication(10)
   let window = AXUIElementCreateApplication(12)
@@ -593,6 +622,7 @@ Task { @MainActor in
   await testDeniedAccessibility()
   testNotificationModes()
   await testClipboardReplacement()
+  await testStalePasteAdvice()
   await testDeliveryWarnings()
   try! await testLastCapture()
   await testSuccessFeedback()
