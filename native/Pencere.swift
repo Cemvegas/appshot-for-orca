@@ -705,18 +705,11 @@ struct CaptureNotice {
     self.message = message ?? outcome.guidance
   }
 
-  var symbol: String {
+  var icon: (name: String, color: NSColor, description: String) {
     switch outcome {
-    case .attached: return "checkmark.circle.fill"
-    case .copied: return "doc.on.clipboard.fill"
-    default: return "exclamationmark.triangle.fill"
-    }
-  }
-  var color: NSColor {
-    switch outcome {
-    case .attached: return .systemGreen
-    case .copied: return .systemBlue
-    default: return .systemOrange
+    case .attached: return ("checkmark.circle.fill", .systemGreen, "Screenshot attached")
+    case .copied: return ("doc.on.clipboard.fill", .systemBlue, "Screenshot copied")
+    default: return ("exclamationmark.triangle.fill", .systemOrange, "Warning")
     }
   }
 }
@@ -740,10 +733,9 @@ struct CaptureNotice {
   }
 
   func show(_ notice: CaptureNotice) throws {
+    let appearance = notice.icon
     guard let frame = notice.visibleFrame,
-      let symbol = NSImage(systemSymbolName: notice.symbol,
-        accessibilityDescription: notice.outcome.isProblem ? "Warning"
-          : notice.outcome == .attached ? "Screenshot attached" : "Screenshot copied")
+      let symbol = NSImage(systemSymbolName: appearance.name, accessibilityDescription: appearance.description)
     else { throw Failure("Feedback unavailable.") }
 
     let surface = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 68, height: 60))
@@ -769,7 +761,7 @@ struct CaptureNotice {
       width: notice.message == nil ? 68 : 60, height: surface.bounds.height))
     icon.image = symbol
     icon.symbolConfiguration = .init(pointSize: notice.message == nil ? 32 : 24, weight: .semibold)
-    icon.contentTintColor = notice.color
+    icon.contentTintColor = appearance.color
     surface.addSubview(icon)
     let size = surface.frame.size
     guard let placement = notice.placement(for: size) else { throw Failure("No space for feedback.") }

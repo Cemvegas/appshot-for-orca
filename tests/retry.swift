@@ -302,8 +302,8 @@
   precondition(pastes == 1 && desktop.results.count == 1)
   precondition(desktop.results[0].outcome == .attached)
   precondition(desktop.results[0].timestamp == Date(timeIntervalSince1970: 0.16))
-  precondition(desktop.visible?.symbol == "checkmark.circle.fill" && desktop.visible?.color == .systemGreen)
-  precondition(desktop.visible?.message == nil)
+  precondition(desktop.visible?.icon.name == "checkmark.circle.fill" && desktop.visible?.icon.color == .systemGreen)
+  precondition(desktop.visible?.icon.description == "Screenshot attached" && desktop.visible?.message == nil)
   desktop.advance(to: 1.159)
   precondition(desktop.visible != nil)
   desktop.advance(to: 1.16)
@@ -319,7 +319,8 @@
     preconditionFailure("Clipboard only must never attempt delivery to Orca")
   }
   precondition(copies == 1 && clipboard.results.map(\.outcome) == [.copied])
-  precondition(clipboard.visible?.symbol == "doc.on.clipboard.fill" && clipboard.visible?.color == .systemBlue)
+  precondition(clipboard.visible?.icon.name == "doc.on.clipboard.fill" && clipboard.visible?.icon.color == .systemBlue)
+  precondition(clipboard.visible?.icon.description == "Screenshot copied")
   clipboard.advance(to: 1.499)
   precondition(clipboard.visible != nil)
   clipboard.advance(to: 1.5)
@@ -473,7 +474,8 @@
       return await routePaste(.current, ui)
     }
     precondition(pastes == attempts && desktop.results.map(\.outcome) == [expected], name)
-    precondition(desktop.visible?.symbol == "exclamationmark.triangle.fill", name)
+    precondition(desktop.visible?.icon.name == "exclamationmark.triangle.fill", name)
+    precondition(desktop.visible?.icon.description == "Warning", name)
     precondition(desktop.visible?.outcome == expected && expected.isProblem, name)
     let reported = desktop.now
     desktop.advance(to: reported + 3.999)
