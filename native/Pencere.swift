@@ -955,13 +955,16 @@ struct CaptureNotice {
     let id = UUID()
     active = id
     peer?.request()
-    func showWhenReady(_ retries: Int) {
+    func showWhenReady(waited: TimeInterval = 0) {
       guard active == id else { return }
       if let peer {
         guard peer.current == peer.window else { dismiss(); return }
         if !peer.acquire() {
-          guard retries > 0 else { dismiss(); return }
-          after(0.02) { showWhenReady(retries - 1) }
+          // Another helper may be in a synchronous AX call. Allow a full
+          // permission notice plus grace, but never strand a standalone picker.
+          guard waited < CaptureOutcome.permissionRequired.duration + 2 else { dismiss(); return }
+          let delay = waited < 0.5 ? 0.02 : 0.1
+          after(delay) { showWhenReady(waited: waited + delay) }
           return
         }
       }
@@ -996,7 +999,7 @@ struct CaptureNotice {
         dismiss()
       }
     }
-    showWhenReady(25)
+    showWhenReady()
   }
 }
 

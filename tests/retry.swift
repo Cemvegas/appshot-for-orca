@@ -212,6 +212,25 @@
   next.advance(to: 1.1)
   precondition(next.visible == nil)
   print("PASS: a second picker excludes the first panel and replaces it before showing its own")
+
+  original.report(.permissionRequired)
+  finished = false
+  original.whenDismissed { finished = true }
+  var generation = 7
+  replacement.report(.deliveryFailed, advice: PasteAdvice(unchanged: { generation == 7 }, needsAccessibility: false))
+  // Keep the old helper busy for over a second before it processes replacement.
+  for step in 1...50 { next.advance(to: 1.1 + Double(step) * 0.03) }
+  generation += 1
+  for _ in 0..<100 where !finished { await pause(5) }
+  precondition(finished && first.visible == nil)
+  next.advance(to: 3)
+  precondition(next.visible?.message == "Clipboard changed. Capture the window again.",
+    "A delayed handoff should show the latest warning with current clipboard guidance")
+  next.advance(to: 6.999)
+  precondition(next.visible?.outcome == .deliveryFailed && next.results.last?.outcome == .deliveryFailed)
+  next.advance(to: 7)
+  precondition(next.visible == nil)
+  print("PASS: a delayed owner gives its replacement full duration with rechecked paste advice")
 }
 
 @MainActor func testSuccessFeedback() async {
