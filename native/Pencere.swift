@@ -632,6 +632,18 @@ enum CaptureOutcome: String, CaseIterable {
   }
 }
 
+enum CaptureProblem: String, LocalizedError {
+  case screenPermission = "Allow AppShot in System Settings → Privacy & Security → Screen & System Audio Recording."
+  case capture = "Couldn’t capture the window. Select it again and retry."
+  case picker = "Couldn’t open the window picker. Choose a window again."
+  case windowMissing = "Window not found. Bring it to the front and try again."
+  case windowChanged = "The window changed. Select it again and retry."
+  case png = "Couldn’t create a PNG. Capture a smaller window."
+  case text = "The text didn’t fit. Try again with Image only."
+
+  var errorDescription: String? { rawValue }
+}
+
 struct CaptureResult {
   let outcome: CaptureOutcome
   let timestamp: Date
@@ -894,19 +906,35 @@ struct CaptureNotice {
     completion?()
   }
 
+  func reportFailure(_ error: Error, fallback: CaptureProblem = .capture, display: CGDirectDisplayID? = nil) {
+    guard !(error is CancellationError) else { return }
+    let denied = (error as? SCStreamError)?.code == .userDeclined
+    let problem: CaptureProblem = denied ? .screenPermission : (error as? CaptureProblem ?? fallback)
+    report(problem == .screenPermission ? .permissionRequired : .operationFailed,
+      message: problem.rawValue, display: display)
+  }
+
   func report(_ outcome: CaptureOutcome, message: String? = nil, display: CGDirectDisplayID? = nil) {
     try? record(CaptureResult(outcome: outcome, timestamp: now()))
+    present(outcome, message: message, display: display)
+  }
+
+  func shortcutDisableFailed() {
+    present(.operationFailed, message: "Couldn’t disable the shortcut. Try again in the AppShot panel.")
+  }
+
+  private func present(_ outcome: CaptureOutcome, message: String?, display: CGDirectDisplayID? = nil) {
     dismiss()
     let id = UUID()
     active = id
     peer?.request()
-    func present(_ retries: Int) {
+    func showWhenReady(_ retries: Int) {
       guard active == id else { return }
       if let peer {
         guard peer.current == peer.window else { dismiss(); return }
         if !peer.acquire() {
           guard retries > 0 else { dismiss(); return }
-          after(0.02) { present(retries - 1) }
+          after(0.02) { showWhenReady(retries - 1) }
           return
         }
       }
@@ -922,28 +950,40 @@ struct CaptureNotice {
         dismiss()
       }
     }
-    present(25)
+    showWhenReady(25)
   }
 }
 
 @discardableResult @MainActor func routeDelivery(
   _ target: PasteMode, feedback: Feedback, display: CGDirectDisplayID? = nil,
   copy: () throws -> Int, unchanged: (Int) -> Bool,
+  hasAccessibility: () -> Bool = { true },
   attach: (Int, @escaping () -> Void) async -> Bool
-) async rethrows -> CaptureOutcome {
-  let change = try copy()
+) async -> CaptureOutcome {
+  let change: Int
+  do { change = try copy() } catch {
+    feedback.report(.operationFailed,
+      message: "Couldn’t copy to the clipboard. Capture the window again.", display: display)
+    return .operationFailed
+  }
   var uncertain = false
   let outcome: CaptureOutcome
+  var message: String?
   if target == .copy {
     outcome = .copied
   } else if await attach(change, { uncertain = true }) {
     outcome = .attached
   } else if uncertain {
     outcome = .unconfirmed
+  } else if !hasAccessibility() {
+    outcome = .permissionRequired
+    let recovery = unchanged(change)
+      ? "Press ⌘V in the intended chat." : "Clipboard changed. Capture again."
+    message = "Allow AppShot in System Settings → Privacy & Security → Accessibility. " + recovery
   } else {
     outcome = unchanged(change) ? .deliveryFailed : .clipboardChanged
   }
-  feedback.report(outcome, display: display)
+  feedback.report(outcome, message: message, display: display)
   return outcome
 }
 
@@ -1283,7 +1323,7 @@ func frontFilter(_ pid: pid_t, _ id: CGWindowID) async throws -> (filter: SCCont
       $0.windowID == id && $0.owningApplication?.processID == pid && $0.isOnScreen
         && $0.windowLayer == 0
     })
-  else { throw Failure("The window closed or was hidden.") }
+  else { throw CaptureProblem.windowMissing }
   return (SCContentFilter(desktopIndependentWindow: window), window.frame)
 }
 func configuration(_ filter: SCContentFilter) throws -> SCStreamConfiguration {
@@ -1302,11 +1342,16 @@ func configuration(_ filter: SCContentFilter) throws -> SCStreamConfiguration {
 func screenshot(_ filter: SCContentFilter) async throws -> CGImage {
   try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration(filter))
 }
-func pickedWindow(_ filter: SCContentFilter, excluding: [Int]) async throws -> (image: CGImage, frame: CGRect?) {
+@MainActor func pickedWindow(
+  _ filter: SCContentFilter, display: inout CGDirectDisplayID?
+) async throws -> CGImage {
   #if compiler(>=6.1)
     if #available(macOS 15.2, *), let window = filter.includedWindows.first {
-      guard !excluding.contains(Int(window.windowID)) else { throw Failure("Choose an app window.") }
-      return (try await screenshot(filter), window.frame)
+      guard !Feedback.shared.excludedWindows.contains(Int(window.windowID)) else {
+        throw CaptureProblem.windowMissing
+      }
+      display = Feedback.shared.sourceDisplay(for: window.frame)
+      return try await screenshot(filter)
     }
   #endif
   // Older pickers don't expose the selected window. Use the onscreen location
@@ -1316,11 +1361,14 @@ func pickedWindow(_ filter: SCContentFilter, excluding: [Int]) async throws -> (
   let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
     as? [[SCStreamFrameInfo: Any]]
   let rect = attachments?.first?[.screenRect] as? NSDictionary
+  if let rect, let frame = CGRect(dictionaryRepresentation: rect) {
+    display = Feedback.shared.sourceDisplay(for: frame)
+  }
   var image: CGImage?
   guard let buffer = sample.imageBuffer,
     VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) == noErr, let image
   else { throw Failure("Couldn’t capture the window.") }
-  return (image, rect.flatMap { CGRect(dictionaryRepresentation: $0) })
+  return image
 }
 func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   guard AXIsProcessTrusted(), app.isActive, windowID(app.processIdentifier) == id,
@@ -1358,15 +1406,6 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   else { return nil }
   return parts.isEmpty ? nil : parts.joined(separator: "\n")
 }
-@MainActor func alert(_ title: String, _ message: String) {
-  let a = NSAlert()
-  a.messageText = title
-  a.informativeText = message
-  a.addButton(withTitle: "OK")
-  NSApp.activate(ignoringOtherApps: true)
-  a.runModal()
-}
-
 // A visible appendix travels with the screenshot even when the host re-encodes PNGs.
 @MainActor func appendix(_ image: CGImage, _ text: String) -> CGImage? {
   let width = max(900, image.width)
@@ -1418,7 +1457,7 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   case .alertFirstButtonReturn: return image
   case .alertSecondButtonReturn:
     guard let combined = appendix(image, text) else {
-      throw Failure("The text didn’t fit. Turn off text preview and try again.")
+      throw CaptureProblem.text
     }
     return combined
   default: throw CancellationError()
@@ -1465,14 +1504,13 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
   _ image: CGImage, _ text: String?, _ settings: [String: Any],
   pinned: ChatIdentity.Pinned?, display: CGDirectDisplayID?
 ) async throws {
-  let output: CGImage
-  do { output = try preview(image, text) } catch is CancellationError { return }
+  let output = try preview(image, text)
   guard let data = NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
-  else { throw Failure("Couldn’t create the PNG.") }
+  else { throw CaptureProblem.png }
   let board = NSPasteboard.general
   let target = PasteMode(rawValue: settings["target"] as? String ?? "current") ?? .copy
   var reason = DeliveryStage.snapshot
-  try await routeDelivery(
+  await routeDelivery(
     target, feedback: .shared, display: display,
     copy: {
       board.clearContents()
@@ -1480,7 +1518,8 @@ func accessible(_ app: NSRunningApplication, _ id: CGWindowID) -> String? {
         throw Failure("Couldn’t copy the screenshot to the clipboard.")
       }
       return board.changeCount
-    }, unchanged: { board.changeCount == $0 }
+    }, unchanged: { board.changeCount == $0 },
+    hasAccessibility: { AXIsProcessTrusted() && CGPreflightPostEventAccess() }
   ) { change, unconfirmed in
     let attached = await paste(
       target, change, pinned, stage: { reason = $0 },
@@ -1543,7 +1582,7 @@ struct Trigger {
       try session.disable(from: .menu)
       exit(0)
     } catch {
-      alert("Could not disable shortcut", error.localizedDescription)
+      Feedback.shared.shortcutDisableFailed()
     }
   }
   func stop() {
@@ -1583,32 +1622,32 @@ struct Trigger {
       }
     }
     let flags = CGEventSource.flagsState(.combinedSessionState).rawValue
-    guard trigger.fire(flags, settings["shortcut"] as? String == "alternate"), !busy,
-      let app = wm.frontmostApplication, app.processIdentifier != getpid()
-    else { return }
+    guard trigger.fire(flags, settings["shortcut"] as? String == "alternate"), !busy else { return }
     guard ownsShortcut else { stop(); return }
+    guard let app = wm.frontmostApplication, app.processIdentifier != getpid() else {
+      Feedback.shared.reportFailure(CaptureProblem.windowMissing)
+      return
+    }
     guard CGPreflightScreenCaptureAccess() else {
       if !CGRequestScreenCaptureAccess() {
-        alert(
-          "Screen recording permission required",
-          "Open System Settings → Privacy & Security → Screen & System Audio Recording."
-        )
+        Feedback.shared.reportFailure(CaptureProblem.screenPermission)
       }
       return
     }
     let destination = ChatIdentity.capture()
     let pid = app.processIdentifier
     guard let id = windowID(pid) else {
-      alert("Window not found", "Bring the app window to the front and try again.")
+      Feedback.shared.reportFailure(CaptureProblem.windowMissing)
       return
     }
     busy = true
     Task {
       defer { busy = false }
+      var display: CGDirectDisplayID?
       do {
         let source = try await frontFilter(pid, id)
-        let display = Feedback.shared.sourceDisplay(for: source.frame)
-        guard app.isActive, windowID(pid) == id else { throw Failure("The selected window changed.") }
+        display = Feedback.shared.sourceDisplay(for: source.frame)
+        guard app.isActive, windowID(pid) == id else { throw CaptureProblem.windowChanged }
         let image = try await screenshot(source.filter)
         let text = settings["text"] as? Bool == true ? accessible(app, id) : nil
         for _ in 0..<100 {
@@ -1616,10 +1655,10 @@ struct Trigger {
           await pause(25)
         }
         guard app.isActive, windowID(pid) == id else {
-          throw Failure("The window changed. The screenshot wasn’t attached.")
+          throw CaptureProblem.windowChanged
         }
         try await deliver(image, text, settings, pinned: destination, display: display)
-      } catch { alert("Window capture failed", error.localizedDescription) }
+      } catch { Feedback.shared.reportFailure(error, display: display) }
     }
   }
   @objc func pick() {
@@ -1652,7 +1691,7 @@ struct Trigger {
   }
   nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
     Task { @MainActor in
-      alert("Couldn’t open the window picker", error.localizedDescription)
+      Feedback.shared.reportFailure(error, fallback: .picker)
       self.finish()
     }
   }
@@ -1660,11 +1699,11 @@ struct Trigger {
     _ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?
   ) {
     Task { @MainActor in
+      var display: CGDirectDisplayID?
       do {
-        let source = try await pickedWindow(filter, excluding: Feedback.shared.excludedWindows)
-        let display = source.frame.flatMap { Feedback.shared.sourceDisplay(for: $0) }
-        try await deliver(source.image, nil, self.settings, pinned: self.selection, display: display)
-      } catch { alert("Window capture failed", error.localizedDescription) }
+        let image = try await pickedWindow(filter, display: &display)
+        try await deliver(image, nil, self.settings, pinned: self.selection, display: display)
+      } catch { Feedback.shared.reportFailure(error, display: display) }
       self.finish()
     }
   }
