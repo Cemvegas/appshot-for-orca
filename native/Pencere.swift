@@ -785,15 +785,19 @@ struct CaptureNotice {
   let window: Int
   private let name: String
   private let directory: URL
-  private var picker: Int32 = -1
+  private var pickerLockFD: Int32 = -1
+  private var pickerToken: Int32 = -1
+  private var visibleToken: Int32 = -1
   private var token: Int32 = -1
-  private var fd: Int32 = -1
+  private var feedbackLockFD: Int32 = -1
   var replaced: (() -> Void)?
 
   init(directory: URL, window: Int) {
     self.window = window
     name = "local.pencere.feedback.\(getuid()).\(directory.lastPathComponent)"
     self.directory = directory
+    notify_register_check(name + ".picker", &pickerToken)
+    notify_register_check(name + ".visible", &visibleToken)
     notify_register_dispatch(name, &token, .main) { [weak self] _ in
       guard let self, self.current != self.window else { return }
       self.replaced?()
@@ -801,11 +805,14 @@ struct CaptureNotice {
   }
   deinit {
     notify_cancel(token)
-    if fd >= 0 { close(fd) }
-    if picker >= 0 { close(picker) }
+    notify_cancel(visibleToken)
+    notify_cancel(pickerToken)
+    if feedbackLockFD >= 0 { close(feedbackLockFD) }
+    if pickerLockFD >= 0 { close(pickerLockFD) }
   }
 
-  var current: Int? {
+  var current: Int? { windowID(token) }
+  private func windowID(_ token: Int32) -> Int? {
     var id: UInt64 = 0
     guard notify_get_state(token, &id) == NOTIFY_STATUS_OK, id > 0 else { return nil }
     return Int(exactly: id)
@@ -818,23 +825,52 @@ struct CaptureNotice {
   private func lock(_ file: String) -> Int32 {
     open(directory.appendingPathComponent(file).path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
   }
-  func beginPicker() -> Bool {
-    guard picker < 0 else { return false }
-    picker = lock("picker.lock")
+  var excludedWindows: [Int] {
+    // A replacement can already own the request while the previous panel is visible.
+    Array(Set([window, current, windowID(visibleToken)].compactMap { $0 }))
+  }
+
+  static func configuration(excluding windows: [Int]) -> SCContentSharingPickerConfiguration {
+    var config = SCContentSharingPickerConfiguration()
+    config.allowedPickerModes = [.singleWindow]
+    config.excludedWindowIDs = windows
+    return config
+  }
+
+  func beginPicker() -> SCContentSharingPickerConfiguration? {
+    guard pickerLockFD < 0 else { return nil }
+    pickerLockFD = lock("picker.lock")
     // A cache error must not disable capture. Only defer to an actual competing picker.
-    return picker >= 0 || errno != EWOULDBLOCK
+    guard pickerLockFD >= 0 || errno != EWOULDBLOCK else { return nil }
+    notify_set_state(pickerToken, UInt64(window))
+    return Self.configuration(excluding: excludedWindows)
   }
   func endPicker() {
-    if picker >= 0 { close(picker) }
-    picker = -1
+    notify_set_state(pickerToken, 0)
+    if pickerLockFD >= 0 { close(pickerLockFD) }
+    pickerLockFD = -1
   }
   func acquire() -> Bool {
-    fd = lock("feedback.lock")
-    return fd >= 0
+    feedbackLockFD = lock("feedback.lock")
+    guard feedbackLockFD >= 0 else { return false }
+    // Publish before checking for selection. Either the picker snapshots this
+    // window, or we wait until selection ends. The picker excludes its own panel.
+    notify_set_state(visibleToken, UInt64(window))
+    if pickerLockFD < 0, windowID(pickerToken) != nil {
+      // Only probe a registered picker, so presentation never prevents a new
+      // picker from starting. An exited helper no longer holds its file lock.
+      let check = lock("picker.lock")
+      guard check >= 0 else { release(); return false }
+      notify_set_state(pickerToken, 0)
+      close(check)
+    }
+    return true
   }
   func release() {
-    if fd >= 0 { close(fd) }
-    fd = -1
+    guard feedbackLockFD >= 0 else { return }
+    notify_set_state(visibleToken, 0)
+    close(feedbackLockFD)
+    feedbackLockFD = -1
   }
 }
 
@@ -877,21 +913,12 @@ struct CaptureNotice {
     peer?.replaced = { [weak self] in self?.dismiss() }
   }
 
-  // The system picker takes an exclusion snapshot. Don't let another
-  // standalone picker open and introduce a new panel during selection.
   func beginPicker() -> SCContentSharingPickerConfiguration? {
-    guard peer?.beginPicker() != false else { return nil }
-    var config = SCContentSharingPickerConfiguration()
-    config.allowedPickerModes = [.singleWindow]
-    config.excludedWindowIDs = excludedWindows
-    return config
+    guard let peer else { return FeedbackPeer.configuration(excluding: []) }
+    return peer.beginPicker()
   }
   func endPicker() { peer?.endPicker() }
-
-  var excludedWindows: [Int] {
-    guard let peer else { return [] }
-    return Array(Set([peer.window, peer.current].compactMap { $0 }))
-  }
+  var excludedWindows: [Int] { peer?.excludedWindows ?? [] }
 
   func sourceDisplay(for window: CGRect) -> CGDirectDisplayID? {
     var best: CGDirectDisplayID?

@@ -231,6 +231,28 @@
   next.advance(to: 7)
   precondition(next.visible == nil)
   print("PASS: a delayed owner gives its replacement full duration with rechecked paste advice")
+
+  original.report(.permissionRequired)
+  replacement.report(.attached)
+  let pickerHost = FeedbackDesktop()
+  let chooser = pickerHost.presenter(peer: FeedbackPeer(directory: temp, window: 103))
+  let selection = chooser.beginPicker()
+  precondition(selection?.excludedWindowIDs.contains(101) == true, "The retiring panel is still on screen")
+  let late = FeedbackDesktop()
+  let listener = late.presenter(peer: FeedbackPeer(directory: temp, window: 104))
+  listener.report(.attached)
+  for _ in 0..<100 where first.visible != nil { await pause(5) }
+  precondition(first.visible == nil)
+  late.advance(to: 1)
+  precondition(late.visible == nil, "A new helper panel cannot appear during window selection")
+  chooser.endPicker()
+  late.advance(to: 1.2)
+  precondition(late.visible?.outcome == .attached)
+  late.advance(to: 2.199)
+  precondition(late.visible?.outcome == .attached)
+  late.advance(to: 2.2)
+  precondition(late.visible == nil)
+  print("PASS: the picker excludes retiring panels and a new helper waits until selection ends")
 }
 
 @MainActor func testSuccessFeedback() async {
