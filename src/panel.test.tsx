@@ -94,6 +94,7 @@ test('an open panel shows each new result and keeps it across shortcut and sampl
    ['permissionRequired','Permission required']
  ]){
    await view.post('capture.changed',{outcome,timestamp:++timestamp})
+   assert.ok(!view.find({text:/⌘V/}), 'The panel cannot verify what is on the clipboard')
    assert.ok(view.find({text:new RegExp(label+'.* · ')}))
  }
  await view.post('shortcut.changed',{running:false})

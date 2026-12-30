@@ -84,7 +84,7 @@ export default function Panel(){
     {info.screen!==undefined?<Stack gap="xs">
       <Text>Screen recording · {info.screen?'On':'Permission required'}</Text>
       <Text>Accessibility · {ready?'On':'Permission required'}</Text>
-      {!ready?<Text muted>Allow Accessibility to paste automatically, or press ⌘V in Orca.</Text>:null}
+      {!ready?<Text muted>Allow Accessibility to paste automatically.</Text>:null}
       {!ready||!info.screen?<Button disabled={busy} onPress={()=>act('permissions')}>Request permissions</Button>:null}
     </Stack>:null}
     <Row><Button variant="ghost" disabled={busy} onPress={()=>act('status')}>Refresh</Button>
